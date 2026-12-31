@@ -14,7 +14,25 @@ concurrency:
   group: testflight
   cancel-in-progress: false
 jobs:
+  # Catch a bad key in seconds, on Linux, before waiting for a Mac.
+  check-key:
+    if: inputs.upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the Apple key
+        env:
+          BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'com.hxppy.skyphone' }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: python3 Scripts/check-apple-key.py
   build:
+    needs: check-key
+    if: ${{ !cancelled() && needs.check-key.result != 'failure' }}
     runs-on: xcode-27
     timeout-minutes: 120
     env:
