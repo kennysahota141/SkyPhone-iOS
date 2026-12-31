@@ -64,6 +64,8 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Test the cellular start
         run: bash Scripts/test-cellular-startup.sh
+      - name: Test the free voice commands
+        run: bash Scripts/test-free-mode.sh
       - name: Test the ChatGPT sign-in and refusals
         run: bash Scripts/test-login.sh
       - name: Compile the app

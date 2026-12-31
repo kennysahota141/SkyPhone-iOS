@@ -50,6 +50,8 @@ struct GlideHome: View {
     @State private var model = ProbeModel()
     @State private var account = GlideAccount()
     @State private var live = GlideLive()
+    @State private var free = FreeSession()
+    @State private var freeMode = false
     @State private var sharingGuide = false
     @State private var continueFromGuide = false
     @AppStorage("glide.sawSharingGuide") private var sawGuide = false
@@ -137,6 +139,12 @@ struct GlideHome: View {
         !needsInitialCheck && !account.skydiveAccessDenied && !account.needsAccessDecision &&
         !account.requiresAccessRecheck && !showVPNWarning && cellularStep == nil &&
         !live.active && reconnect == nil && !setup
+    }
+
+    // Needs a paired phone, never a ChatGPT account.
+    private var offerFree: Bool {
+        hasPhone && recovery != .pairAgain && !account.busy && !account.checkingAccess &&
+        !live.active && reconnect == nil && cellularStep == nil && !setup
     }
 
     private var accessConfirmation: some View {
@@ -234,7 +242,7 @@ struct GlideHome: View {
 
     private func handleShortcut() {
         guard phase == .active, SkydiveLaunch.shared.consume() else { return }
-        guard cellularStep == nil, !live.active, reconnect == nil, !account.busy, !setup, !localTest,
+        guard cellularStep == nil, !live.active, !freeMode, reconnect == nil, !account.busy, !setup, !localTest,
               !share, !explainNotifications, !resumeAfterNotifications, !inbox.presented, page == nil else { return }
         account.restoreIfNeeded()
         guard !account.skydiveAccessDenied, !account.needsAccessDecision, !needsInitialCheck else { return }
@@ -735,6 +743,15 @@ struct GlideHome: View {
                         }
                     }
                 }
+                if offerFree {
+                    Button { problem = ""; freeMode = true } label: {
+                        Label("Use free voice control",systemImage:"mic.fill").font(.headline)
+                            .frame(maxWidth:340,minHeight:44)
+                    }
+                    .buttonStyle(.bordered).padding(.top,10)
+                    .accessibilityHint("Works without ChatGPT.")
+                    .accessibilityIdentifier("session.freeMode")
+                }
                 if offerCellular {
                     Button(action:startOnCellular) {
                         Label("Use cellular data",systemImage:"antenna.radiowaves.left.and.right")
@@ -899,6 +916,7 @@ struct GlideHome: View {
                 .onDisappear { if !account.signedIn { problem = "" } }
         }
         .sheet(isPresented:$localTest) { PhoneTapCheck(model:model) }
+        .fullScreenCover(isPresented:$freeMode) { FreeModeView(model:model,session:free) }
         .sheet(isPresented:$setup,onDismiss:{ finishingSetup = false }) {
             NavigationStack {
                 if finishingSetup {
@@ -972,15 +990,17 @@ struct GlideHome: View {
                 returnedFromSession = live.streaming
                 reconnect?.cancel()
                 live.background(true)
+                free.sceneChanged(background:true)
             }
             if phase == .active {
                 account.restoreIfNeeded()
+                free.sceneChanged(background:false)
                 if model.chatGPTUnreachable { model.checkVPNReachability() }
             }
             if phase == .inactive && model.pairing {
                 model.prepareForSettings()
             } else {
-                model.sceneChanged(isBackground:phase == .background, streamingAudio:live.streaming)
+                model.sceneChanged(isBackground:phase == .background, streamingAudio:live.streaming || free.recording)
             }
             if phase == .active { handleShortcut() }
         }

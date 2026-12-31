@@ -1,0 +1,547 @@
+import AVFoundation
+import CellUse
+import DeviceHubClient
+import DeviceHubCore
+import DeviceHubMedia
+import Foundation
+import Observation
+import Speech
+import UIKit
+
+/// The microphone callback runs on an audio thread. Only this box crosses over.
+private final class SpeechFeed: @unchecked Sendable {
+    private let lock = NSLock()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+
+    func use(_ next: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        defer { lock.unlock() }
+        request?.endAudio()
+        request = next
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        request?.append(buffer)
+    }
+}
+
+private struct SpeechUpdate: Sendable {
+    let turn: Int
+    let text: String
+    let ended: Bool
+}
+
+/// Voice control without an account. Speech, screen text and planning all stay
+/// on this iPhone. Every action needs a fresh screen from the paired session.
+@MainActor @Observable final class FreeSession {
+    enum State { case off, connecting, listening, working }
+    private(set) var state = State.off
+    private(set) var heard = ""
+    private(set) var status = ""
+    var active: Bool { state != .off }
+    /// True once the microphone keeps the app running in the background.
+    private(set) var recording = false
+
+    @ObservationIgnored private weak var model: ProbeModel?
+    @ObservationIgnored private var device: DeviceSession?
+    @ObservationIgnored private var start: Task<Void, Never>?
+    @ObservationIgnored private var work: Task<Void, Never>?
+    @ObservationIgnored private var updates: Task<Void, Never>?
+    @ObservationIgnored private var ticker: Task<Void, Never>?
+    @ObservationIgnored private var noteTimer: Task<Void, Never>?
+    @ObservationIgnored private let feed = SpeechFeed()
+    @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var recognizer: SFSpeechRecognizer?
+    @ObservationIgnored private var recognition: SFSpeechRecognitionTask?
+    @ObservationIgnored private var sink: AsyncStream<SpeechUpdate>.Continuation?
+    @ObservationIgnored private var observers = [NSObjectProtocol]()
+    @ObservationIgnored private let launcher = PairedLauncher()
+    @ObservationIgnored private let activity = SessionActivity()
+    @ObservationIgnored private var turn = 0
+    @ObservationIgnored private var turnStarted = 0.0
+    @ObservationIgnored private var hearing = ""
+    @ObservationIgnored private var changedAt = 0.0
+    @ObservationIgnored private var quickFailures = 0
+    @ObservationIgnored private var lastCommand = 0.0
+    @ObservationIgnored private var announced = false
+    @ObservationIgnored private var lastAction = Date.distantPast
+    private static let idleLimit = 600.0
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    // MARK: Start and stop
+
+    func begin(_ model: ProbeModel, confirmSwitch: @escaping @MainActor () async -> Bool) {
+        guard state == .off, start == nil else { return }
+        state = .connecting
+        heard = ""
+        status = "Connecting to this iPhone…"
+        self.model = model
+        start = Task { [weak self] in
+            guard let self else { return }
+            defer { self.start = nil }
+            do {
+                guard await AVAudioApplication.requestRecordPermission() else {
+                    throw GlideError("Allow the microphone for SkyPhone in Settings.")
+                }
+                guard await Self.allowSpeech() else {
+                    throw GlideError("Allow Speech Recognition for SkyPhone in Settings.")
+                }
+                self.recognizer = try Self.localRecognizer()
+                try await model.restorePhone(confirmSwitch: confirmSwitch)
+                try Task.checkCancellation()
+                try self.open(model)
+            } catch {
+                let cancelled = Task.isCancelled || error is CancellationError
+                if self.state == .connecting { self.stop(cancelled ? "" : Self.explain(error)) }
+                // Stop can also be tapped while connecting. Leave nothing open.
+                if !model.closing, model.hasSession || model.discoveryActive { await model.stop() }
+            }
+        }
+    }
+
+    private static func explain(_ error: Error) -> String {
+        if let error = error as? GlideError { return error.message }
+        if let issue = error as? DiscoveryIssue { return issue.guidance }
+        switch error as? GlideReconnectError {
+        case .pairing, .choose: return "Pair this iPhone first. Open Settings in SkyPhone, then Phone control."
+        case .tunnel: return "SkyPhone’s local VPN didn’t start. Tap Start and allow it."
+        case .busy: return "Phone control is busy. Try again in a moment."
+        default: return "SkyPhone couldn’t reach this iPhone. Turn on Wi-Fi or Airplane Mode, then tap Start again."
+        }
+    }
+
+    private func open(_ model: ProbeModel) throws {
+        guard model.readyToStream, let device = model.session else {
+            throw GlideError("SkyPhone couldn’t read your screen. Try again.")
+        }
+        self.device = device
+        // Mark the frame stream as in use so development probes stay idle.
+        let (_, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        model.liveFrameSignal = signal
+        let (stream, sink) = AsyncStream<SpeechUpdate>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        self.sink = sink
+        updates = Task { [weak self] in
+            for await update in stream {
+                guard !Task.isCancelled else { return }
+                self?.receive(update)
+            }
+        }
+        try startAudio()
+        observe()
+        recording = true
+        lastCommand = now
+        lastAction = .distantPast
+        quickFailures = 0
+        state = .listening
+        status = "Listening"
+        listen()
+        activity.start()
+        activity.update(.sharing)
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                self?.tick()
+            }
+        }
+    }
+
+    func stop(_ reason: String = "") {
+        guard state != .off else { return }
+        state = .off
+        recording = false
+        status = reason
+        start?.cancel()
+        work?.cancel(); work = nil
+        ticker?.cancel(); ticker = nil
+        updates?.cancel(); updates = nil
+        noteTimer?.cancel(); noteTimer = nil
+        launcher.cancelLaunch()
+        turn += 1
+        sink?.finish(); sink = nil
+        feed.use(nil)
+        recognition?.cancel(); recognition = nil
+        stopAudio()
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers = []
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        activity.end()
+        guard let device else { return }
+        self.device = nil
+        model?.liveFrameSignal?.finish()
+        model?.liveFrameSignal = nil
+        if let model, model.session?.id == device.id { model.disconnectAfterLiveStop() }
+    }
+
+    func sceneChanged(background: Bool) {
+        guard recording else {
+            // Connecting needs the app on screen for permission prompts.
+            if background && state == .connecting { stop("Keep SkyPhone open until it says Listening.") }
+            return
+        }
+        activity.setBackgrounded(background)
+    }
+
+    // MARK: Listening
+
+    private nonisolated static func allowSpeech() async -> Bool {
+        await withCheckedContinuation { reply in
+            SFSpeechRecognizer.requestAuthorization { reply.resume(returning: $0 == .authorized) }
+        }
+    }
+
+    // Never fall back to Apple's servers. Commands are English, so use an
+    // English recognizer even when the phone uses another language.
+    private static func localRecognizer() throws -> SFSpeechRecognizer {
+        let current = Locale.current
+        let locales = (current.language.languageCode?.identifier == "en" ? [current] : []) + [Locale(identifier: "en-US")]
+        for locale in locales {
+            if let found = SFSpeechRecognizer(locale: locale), found.supportsOnDeviceRecognition { return found }
+        }
+        throw GlideError("On-device English speech isn’t ready. Turn on Dictation in Settings → General → Keyboard, wait for the download, then try again.")
+    }
+
+    private func startAudio() throws {
+        let audio = AVAudioSession.sharedInstance()
+        try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers])
+        try audio.setActive(true)
+        let engine = AVAudioEngine()
+        let node = engine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone available.") }
+        node.installTap(onBus: 0, bufferSize: 2048, format: format, block: Self.tap(feed))
+        do { try engine.start() } catch {
+            node.removeTap(onBus: 0)
+            throw GlideError("The microphone didn’t start. Close other apps that use it and try again.")
+        }
+        self.engine = engine
+    }
+
+    private func stopAudio() {
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+    }
+
+    // Closures formed on the main actor can trap on the audio thread.
+    private nonisolated static func tap(_ feed: SpeechFeed) -> AVAudioNodeTapBlock {
+        { buffer, _ in feed.append(buffer) }
+    }
+
+    private nonisolated static func results(
+        _ sink: AsyncStream<SpeechUpdate>.Continuation, turn: Int
+    ) -> @Sendable (SFSpeechRecognitionResult?, (any Error)?) -> Void {
+        { result, error in
+            sink.yield(SpeechUpdate(turn: turn, text: result?.bestTranscription.formattedString ?? "",
+                                    ended: error != nil || result?.isFinal == true))
+        }
+    }
+
+    private func observe() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
+                                            object: nil, queue: nil) { [weak self] note in
+            guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  type == AVAudioSession.InterruptionType.began.rawValue else { return }
+            Task { @MainActor in self?.stop("Another app took the microphone. Tap Start to listen again.") }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                            object: nil, queue: nil) { [weak self] note in
+            // Only a new or lost device needs a new engine.
+            guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  [AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue,
+                   AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue].contains(reason) else { return }
+            Task { @MainActor in self?.restartAudio() }
+        })
+    }
+
+    private func restartAudio() {
+        guard recording else { return }
+        stopAudio()
+        do {
+            try startAudio()
+            listen()
+        } catch { stop("The microphone changed and didn’t restart. Tap Start to listen again.") }
+    }
+
+    private func listen() {
+        guard recording || state == .listening, let recognizer, let sink else { return }
+        recognition?.cancel()
+        turn += 1
+        hearing = ""
+        turnStarted = now
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = true
+        request.contextualStrings = ["Sky", "SkyPhone", "scroll down", "scroll up", "go home", "go back",
+                                     "swipe left", "swipe right", "stop listening"]
+        feed.use(request)
+        recognition = recognizer.recognitionTask(with: request, resultHandler: Self.results(sink, turn: turn))
+    }
+
+    private func receive(_ update: SpeechUpdate) {
+        guard recording, update.turn == turn else { return }
+        if !update.text.isEmpty, update.text != hearing {
+            hearing = update.text
+            changedAt = now
+            quickFailures = 0
+        }
+        guard update.ended else { return }
+        if !hearing.isEmpty { accept(hearing); return }
+        // Silence ends a turn normally. Repeated instant failures are a fault.
+        quickFailures = now - turnStarted < 2 ? quickFailures + 1 : 0
+        guard quickFailures < 8 else {
+            stop("Speech recognition stopped working. Tap Start to try again.")
+            return
+        }
+        let ended = turn
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, self.recording, self.turn == ended else { return }
+            self.listen()
+        }
+    }
+
+    private func tick() {
+        guard recording, let device else { return }
+        guard let model, model.session?.id == device.id else {
+            stop("Phone control disconnected. Tap Start to reconnect.")
+            return
+        }
+        if !hearing.isEmpty {
+            if now - changedAt > 1.1 { accept(hearing) }
+        } else if now - turnStarted > 50 { listen() }
+        if work == nil, now - lastCommand > Self.idleLimit {
+            stop("Stopped after 10 minutes without a command.")
+        }
+    }
+
+    private func accept(_ text: String) {
+        heard = text
+        listen()
+        let commands = FreeCommand.parse(text)
+        if commands.contains(.end) { stop(); return }
+        if commands.contains(.cancel) {
+            work?.cancel()
+            status = "Stopped. Listening"
+            return
+        }
+        // Ordinary conversation is ignored.
+        guard !commands.isEmpty else { return }
+        lastCommand = now
+        guard work == nil else {
+            status = "Still working. Say “stop” to cancel."
+            return
+        }
+        state = .working
+        announced = false
+        work = Task { [weak self] in
+            guard let self else { return }
+            do {
+                for command in commands { try await self.perform(command) }
+                if self.recording, !self.announced { self.status = "Done. Listening" }
+            } catch {
+                if self.recording, !Task.isCancelled, !(error is CancellationError) {
+                    self.show(.help, (error as? GlideError)?.message ?? "That didn’t work. Try again.")
+                }
+            }
+            self.work = nil
+            if self.recording { self.state = .listening }
+        }
+    }
+
+    private func show(_ kind: SessionNote.Kind, _ text: String) {
+        status = text
+        announced = true
+        guard let note = SessionNote(kind, text) else { return }
+        if kind == .help || kind == .reply { _ = activity.requestReply(note.preview) }
+        else { activity.update(.feedback(note.preview)) }
+        noteTimer?.cancel()
+        noteTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            guard let self, self.recording else { return }
+            self.activity.update(.sharing)
+        }
+    }
+
+    // MARK: Acting
+
+    private func usable(_ geometry: GlideScreenGeometry) -> Bool {
+        guard recording, let device, let model, model.session?.id == device.id, model.inputReady,
+              let frame = model.latestFrame else { return false }
+        return frame.glideGeometry == geometry &&
+            GlideControlState.captureIsFresh(frame.metadata.receivedAt, now: Date())
+    }
+
+    // Wait for a screen captured after the previous action settled.
+    private func screen() async throws -> (RemoteDisplayFrame, GlideScreenGeometry) {
+        let settled = lastAction.addingTimeInterval(0.6)
+        let deadline = now + 5
+        while now < deadline {
+            try Task.checkCancellation()
+            if let frame = model?.latestFrame, frame.metadata.receivedAt > settled,
+               let geometry = frame.glideGeometry, usable(geometry) { return (frame, geometry) }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        throw GlideError("I can’t see the screen. Keep your iPhone unlocked.")
+    }
+
+    private func perform(_ command: FreeCommand) async throws {
+        try Task.checkCancellation()
+        guard let device, let model else { throw CancellationError() }
+        // SkyPhone's own buttons are never a target.
+        switch command {
+        case .open, .home, .volumeUp, .volumeDown, .ask, .cancel, .end: break
+        default:
+            guard model.backgrounded else { throw GlideError("Open another app first. Say “open” and its name.") }
+        }
+        switch command {
+        case .cancel, .end: return
+        case .ask(let goal): try await plan(goal)
+        case .open(let name): try await open(name)
+        case .home: try await button(.home)
+        case .volumeUp: try await button(.volumeUp)
+        case .volumeDown: try await button(.volumeDown)
+        case .back: try await gesture(.swipe(fromX: 0.004, fromY: 0.5, toX: 0.75, toY: 0.5, duration: 0.3))
+        case .scroll(.up), .swipe(.down): try await gesture(.swipe(fromX: 0.5, fromY: 0.32, toX: 0.5, toY: 0.74, duration: 0.35))
+        case .scroll, .swipe(.up): try await gesture(.swipe(fromX: 0.5, fromY: 0.74, toX: 0.5, toY: 0.32, duration: 0.35))
+        case .swipe(.left): try await gesture(.swipe(fromX: 0.85, fromY: 0.5, toX: 0.15, toY: 0.5, duration: 0.3))
+        case .swipe(.right): try await gesture(.swipe(fromX: 0.15, fromY: 0.5, toX: 0.85, toY: 0.5, duration: 0.3))
+        case .returnKey: try await key(.return, on: device)
+        case .backspace: try await key(.delete, on: device)
+        case .type(let text): try await write(text, on: device)
+        case .tap(let label, let position):
+            switch try await tap(label, position) {
+            case .one: break
+            case .several(let count): throw GlideError("I see \(count) matches for “\(label)”. Say “tap first \(label)” or “tap second \(label)”.")
+            case .none: throw GlideError("I can’t find “\(label)” on the screen.")
+            }
+        }
+    }
+
+    private func open(_ name: String) async throws {
+        status = "Opening \(name)…"
+        _ = try await screen()
+        let (opened, path) = try await launcher.openApp(.installedApp(name.lowercased())) { recording }
+        lastAction = Date()
+        guard opened || path == .launchTimeout || path == .launchExpired else {
+            throw GlideError(path == .appNotMatched ? "I couldn’t find one app called “\(name)”." : "\(name) didn’t open.")
+        }
+        // Leaving SkyPhone takes a moment. The next action needs the new app.
+        let deadline = now + 2
+        while model?.backgrounded == false, now < deadline { try await Task.sleep(for: .milliseconds(100)) }
+        lastAction = Date()
+    }
+
+    private func button(_ button: DeviceButton) async throws {
+        let (_, geometry) = try await screen()
+        guard usable(geometry), let device else { throw GlideError("Touch control isn’t ready.") }
+        try await device.command(.buttonTap(button))
+        lastAction = Date()
+    }
+
+    private func gesture(_ action: PhoneAction) async throws {
+        let (_, geometry) = try await screen()
+        try await deliver(action, geometry)
+    }
+
+    private func deliver(_ action: PhoneAction, _ geometry: GlideScreenGeometry) async throws {
+        guard let device else { throw CancellationError() }
+        defer { lastAction = Date() }
+        try await PhoneInputDelivery.deliver(action, settleVertical: true, acknowledgesKeyRelease: true,
+                                             contextIsValid: { self.usable(geometry) }, send: { event in
+            let command = try geometry.command(for: event)
+            if case .character = event {
+                try await KeyRelease.send { try await device.command(command) }
+            } else {
+                try await device.command(command)
+            }
+        })
+    }
+
+    private func key(_ key: DeviceKey, on device: DeviceSession) async throws {
+        let (_, geometry) = try await screen()
+        guard usable(geometry) else { throw GlideError("Touch control isn’t ready.") }
+        try await KeyRelease.send { try await device.command(.keyTap(key, modifiers: [])) }
+        lastAction = Date()
+    }
+
+    private func write(_ text: String, on device: DeviceSession) async throws {
+        guard LiveText.accepts(text) else { throw GlideError("I can’t type that text.") }
+        let (_, geometry) = try await screen()
+        guard LiveText.needsPaste(text) else {
+            try await deliver(.typeText(text), geometry)
+            return
+        }
+        try await PairedLauncher.withStagedText(text) {
+            guard usable(geometry) else { throw GlideError("The screen changed before I could type.") }
+            try await KeyRelease.send { try await device.command(.keyTap(.character("v"), modifiers: [.command])) }
+        }
+        lastAction = Date()
+    }
+
+    private func tap(_ label: String, _ position: Int?) async throws -> LabelMatch {
+        let (frame, geometry) = try await screen()
+        let match = LabelMatch.find(label, position: position, in: try await ScreenReader.read(frame))
+        try Task.checkCancellation()
+        if case .one(let found) = match { try await deliver(.tap(x: found.x, y: found.y), geometry) }
+        return match
+    }
+
+    // MARK: Larger requests
+
+    private func plan(_ goal: String) async throws {
+        if let problem = FreeBrain.problem { throw GlideError(problem) }
+        var done = [String]()
+        var last: FreeCommand?
+        var misses = 0
+        for _ in 0..<7 {
+            status = "Thinking…"
+            // SkyPhone's own screen has nothing to act on.
+            var labels = [ScreenLabel]()
+            if model?.backgrounded == true { 
+                let (frame, _) = try await screen()
+                labels = try await ScreenReader.read(frame)
+            }
+            let step: FreeStep
+            do { step = try await FreeBrain.next(goal: goal, done: done, labels: labels) }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw GlideError("Apple’s AI couldn’t answer right now. Try a simple command, like “open YouTube”.") }
+            try Task.checkCancellation()
+            guard let command = step.command else {
+                show(.done, done.isEmpty ? "I’m not sure how to do that. Try one step at a time." : "Finished. Check the screen.")
+                return
+            }
+            if command == last, case .scroll = command {} else if command == last {
+                show(.help, "I got stuck. Tell me the next step.")
+                return
+            }
+            last = command
+            if case .tap(let label, _) = command {
+                guard !LabelMatch.needsOwner(label) else {
+                    show(.help, "Say “tap \(label)” yourself if you want that.")
+                    return
+                }
+                status = "Tapping \(label)…"
+                let match = try await tap(label, nil)
+                if case .one = match { done.append("tapped \(label)") }
+                else {
+                    misses += 1
+                    guard misses < 3 else { show(.help, "I couldn’t find the right button. Tell me the next step."); return }
+                    done.append("could not tap \(label), choose something else")
+                }
+            } else {
+                try await perform(command)
+                switch command {
+                case .open(let name): done.append("opened \(name)")
+                case .type(let text): done.append("typed \(text)")
+                case .scroll(let direction): done.append("scrolled \(direction.rawValue)")
+                case .home: done.append("went to the Home Screen")
+                default: done.append("went back")
+                }
+            }
+        }
+        show(.help, "That’s as far as I can go. Tell me the next step.")
+    }
+}

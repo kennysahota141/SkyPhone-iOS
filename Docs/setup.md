@@ -70,6 +70,16 @@ and elapsed time before sending. Leave out passcodes and pairing codes.
 Pairing is saved for reconnection. Repeat preparation if a device update or
 service-readiness check requires it; renew signing when required by your account.
 
+### Free voice control
+
+After pairing, tap **Use free voice control** on the home screen. It needs no
+ChatGPT account, key or payment. Speech recognition, screen text and planning
+run on the iPhone with Apple's Speech, Vision and Foundation Models frameworks.
+Say “open YouTube”, “tap Settings”, “scroll down”, “type hello” or “go home”.
+Start larger requests with “Sky”; these need Apple Intelligence. It taps
+visible text only, not icons. The on-device model never taps Send, Buy, Delete
+and similar buttons by itself. Say “stop” to cancel or “stop listening” to end.
+
 ### While an agent runs
 
 - Keep the phone unlocked, Developer Mode enabled and the local tunnel active.
