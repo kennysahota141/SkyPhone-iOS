@@ -98,7 +98,14 @@ def main():
     parser.add_argument("export_options", type=Path, help="Xcode export options plist")
     parser.add_argument("export_path", type=Path, help="Xcode export output path")
     parser.add_argument("--allow-provisioning-updates", action="store_true")
+    parser.add_argument("--authentication-key-path", type=Path, help="App Store Connect API key (.p8)")
+    parser.add_argument("--authentication-key-id")
+    parser.add_argument("--authentication-key-issuer-id")
     args = parser.parse_args()
+
+    key = (args.authentication_key_path, args.authentication_key_id, args.authentication_key_issuer_id)
+    if any(key) and not all(key):
+        parser.error("pass all three --authentication-key options together")
 
     with args.export_options.open("rb") as file:
         options = plistlib.load(file)
@@ -114,6 +121,9 @@ def main():
     ]
     if args.allow_provisioning_updates:
         command.append("-allowProvisioningUpdates")
+    if all(key):
+        command += ["-authenticationKeyPath", key[0].resolve(), "-authenticationKeyID", key[1],
+                    "-authenticationKeyIssuerID", key[2]]
     return subprocess.run(command).returncode
 
 

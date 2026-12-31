@@ -1,0 +1,53 @@
+name: Build for TestFlight
+# Manual only. Signing secrets are read by the last step, after all third-party
+# code has been built, and never by pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Sign and upload to TestFlight (off = only test that it compiles)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'com.hxppy.skyphone' }}
+      BUILD_NUMBER: 116.${{ github.run_number }}.${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Apple secrets are set
+        if: inputs.upload
+        env:
+          HAS_ALL: ${{ secrets.APPLE_TEAM_ID != '' && secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_KEY_P8 != '' }}
+        run: |
+          if [ "$HAS_ALL" != true ]; then
+            echo "::error::Add APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID and ASC_KEY_P8 in Settings > Secrets and variables > Actions. See Docs/testflight-setup.md."
+            exit 1
+          fi
+      - name: Install build tools
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Compile the app
+        run: bash Scripts/testflight.sh archive
+      - name: Sign and upload to TestFlight
+        if: inputs.upload
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: bash Scripts/testflight.sh upload
