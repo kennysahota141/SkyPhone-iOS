@@ -38,7 +38,7 @@
 
     // The app service can bring an existing app forward without needing
     // that app to register a URL scheme. Only a fresh screen verifies it.
-    func openApp(_ app:QuickLaunch, valid: () -> Bool) async throws -> (Bool,GlideReport.LinkPath) {
+    func openApp(_ app:QuickLaunch, patience: Duration = .milliseconds(4000), valid: () -> Bool) async throws -> (Bool,GlideReport.LinkPath) {
         pickupMs = nil
         serviceMs = nil
         try Task.checkCancellation()
@@ -65,7 +65,7 @@
                 cancelLaunch()
             }
         }
-        let deadline = ContinuousClock.now.advanced(by:.milliseconds(4000))
+        let deadline = ContinuousClock.now.advanced(by:patience)
         skydive_watch_launch(id) { @Sendable id in PairedLauncher.launchFinished(id) }
         try await Self.launchGate.wait(until:deadline) {
             pendingLaunch == id && valid() && skydive_launch_poll(id,false) == 0

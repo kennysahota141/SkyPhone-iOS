@@ -134,9 +134,8 @@ private struct SpeechUpdate: Sendable {
         lastCommand = now
         lastAction = .distantPast
         quickFailures = 0
-        state = .listening
-        status = "Listening"
         listen()
+        prepareApps()
         activity.start()
         activity.update(.sharing)
         ticker = Task { [weak self] in
@@ -144,6 +143,21 @@ private struct SpeechUpdate: Sendable {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 self?.tick()
             }
+        }
+    }
+
+    // Read the list of installed apps while SkyPhone is still on screen, so the
+    // first "open" is quick. No app has this name, so nothing is launched.
+    private func prepareApps() {
+        state = .working
+        status = "Getting your apps ready…"
+        work = Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.launcher.openApp(.installedApp("skyphone app list check"), patience: .seconds(11)) { self.recording }
+            self.work = nil
+            guard self.recording else { return }
+            self.state = .listening
+            self.status = "Listening"
         }
     }
 
@@ -310,7 +324,8 @@ private struct SpeechUpdate: Sendable {
             return
         }
         if !hearing.isEmpty {
-            if now - changedAt > 1.1 { accept(hearing) }
+            // Steady background talk must not hold a command back forever.
+            if now - changedAt > 1.1 || now - turnStarted > 60 { accept(hearing) }
         } else if now - turnStarted > 50 { listen() }
         if work == nil, now - lastCommand > Self.idleLimit {
             stop("Stopped after 10 minutes without a command.")
@@ -327,8 +342,14 @@ private struct SpeechUpdate: Sendable {
             status = "Stopped. Listening"
             return
         }
-        // Ordinary conversation is ignored.
-        guard !commands.isEmpty else { return }
+        guard !commands.isEmpty else {
+            // Ordinary conversation is ignored, but never leave a failed
+            // command or a first try inside SkyPhone without an answer.
+            guard work == nil else { return }
+            if let hint = FreeCommand.hint(text) { show(.help, hint) }
+            else if model?.backgrounded == false { status = "That isn’t a command. Try “open YouTube”." }
+            return
+        }
         lastCommand = now
         guard work == nil else {
             status = "Still working. Say “stop” to cancel."
@@ -423,15 +444,52 @@ private struct SpeechUpdate: Sendable {
     private func open(_ name: String) async throws {
         status = "Opening \(name)…"
         _ = try await screen()
-        let (opened, path) = try await launcher.openApp(.installedApp(name.lowercased())) { recording }
-        lastAction = Date()
-        guard opened || path == .launchTimeout || path == .launchExpired else {
-            throw GlideError(path == .appNotMatched ? "I couldn’t find one app called “\(name)”." : "\(name) didn’t open.")
+        let inside = model?.backgrounded == false
+        for candidate in FreeCommand.appNames(name) {
+            var (opened, path) = try await launcher.openApp(.installedApp(candidate), patience: .seconds(11)) { recording }
+            if !opened, path == .launchExpired {
+                // The launcher was restarting after an app switch.
+                _ = try await screen()
+                (opened, path) = try await launcher.openApp(.installedApp(candidate), patience: .seconds(11)) { recording }
+            }
+            lastAction = Date()
+            // A timed-out request may still have opened the app. Only leaving
+            // SkyPhone proves it.
+            if opened || (inside && path == .launchTimeout), try await leftForApp() { return }
+            // Only a missing name is worth another spelling.
+            if path != .appNotMatched { break }
         }
-        // Leaving SkyPhone takes a moment. The next action needs the new app.
-        let deadline = now + 2
+        try await search(name)
+    }
+
+    // Inside SkyPhone, success is visible: the app goes to the background.
+    private func leftForApp() async throws -> Bool {
+        let deadline = now + 2.5
         while model?.backgrounded == false, now < deadline { try await Task.sleep(for: .milliseconds(100)) }
         lastAction = Date()
+        return model?.backgrounded == true
+    }
+
+    // The way a person does it: Home Screen, swipe down, type, tap the result.
+    private func search(_ name: String) async throws {
+        guard let device else { throw CancellationError() }
+        status = "Searching for \(name)…"
+        try await button(.home)
+        guard try await leftForApp() else { throw GlideError("I couldn’t leave SkyPhone. Go to the Home Screen and say it again.") }
+        try await Task.sleep(for: .milliseconds(500))
+        try await gesture(.swipe(fromX: 0.5, fromY: 0.3, toX: 0.5, toY: 0.77, duration: 0.3), settle: false)
+        try await Task.sleep(for: .milliseconds(500))
+        let spelling = FreeCommand.appNames(name)[0]
+        try await write(spelling, on: device)
+        try await Task.sleep(for: .milliseconds(700))
+        let (frame, geometry) = try await screen()
+        // Results sit above the keyboard. The typed text sits lower down.
+        let results = try await ScreenReader.read(frame).filter { $0.y < 0.45 }
+        guard case .one(let found) = LabelMatch.find(spelling, position: 1, in: results) else {
+            try await button(.home)
+            throw GlideError("I couldn’t find an app called “\(name)”.")
+        }
+        try await deliver(.tap(x: found.x, y: found.y), geometry)
     }
 
     private func button(_ button: DeviceButton) async throws {
@@ -441,15 +499,15 @@ private struct SpeechUpdate: Sendable {
         lastAction = Date()
     }
 
-    private func gesture(_ action: PhoneAction) async throws {
+    private func gesture(_ action: PhoneAction, settle: Bool = true) async throws {
         let (_, geometry) = try await screen()
-        try await deliver(action, geometry)
+        try await deliver(action, geometry, settle: settle)
     }
 
-    private func deliver(_ action: PhoneAction, _ geometry: GlideScreenGeometry) async throws {
+    private func deliver(_ action: PhoneAction, _ geometry: GlideScreenGeometry, settle: Bool = true) async throws {
         guard let device else { throw CancellationError() }
         defer { lastAction = Date() }
-        try await PhoneInputDelivery.deliver(action, settleVertical: true, acknowledgesKeyRelease: true,
+        try await PhoneInputDelivery.deliver(action, settleVertical: settle, acknowledgesKeyRelease: true,
                                              contextIsValid: { self.usable(geometry) }, send: { event in
             let command = try geometry.command(for: event)
             if case .character = event {

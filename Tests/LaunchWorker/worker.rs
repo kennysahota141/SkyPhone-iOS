@@ -116,7 +116,7 @@ async fn connection_reuse_and_timeout() {
         ("WhatsApp", 1),
         ("Whats App", 1),
         ("Notes", -5),
-        ("Whats", -5),
+        ("Whats", 1),
         ("SkyApp", -5),
         ("Notes", -5),
         ("Secret", -5),
@@ -131,9 +131,9 @@ async fn connection_reuse_and_timeout() {
         tokio::task::yield_now().await;
         assert_eq!(skydive_launch_poll(id, true), status);
     }
-    assert_eq!(REQUESTS.load(SeqCst), 7);
+    assert_eq!(REQUESTS.load(SeqCst), 8);
     assert_eq!(CONNECTIONS.load(SeqCst), 2);
-    assert_eq!(LISTS.load(SeqCst), 4);
+    assert_eq!(LISTS.load(SeqCst), 2);
     let stage = |bytes: &[u8]| unsafe { skyphone_stage_text(bytes.as_ptr(), bytes.len()) };
     for invalid in [b"".as_slice(), b"a\nb", b"a\0b", &[0xff], &[b'a';4097]] {
         assert_eq!(stage(invalid), 0);
@@ -171,12 +171,18 @@ async fn connection_reuse_and_timeout() {
     assert_eq!(skydive_launch_begin(1), 0);
     let replacement = tokio::spawn(serve(tcp::handle::AdapterHandle, RsdHandshake));
     tokio::task::yield_now().await;
-    assert_eq!(REQUESTS.load(SeqCst), 7);
+    assert_eq!(REQUESTS.load(SeqCst), 8);
     let fresh = skydive_launch_begin(2);
     assert_ne!(fresh, 0);
     tokio::task::yield_now().await;
     assert_eq!(skydive_launch_poll(fresh, true), 1);
-    assert_eq!(REQUESTS.load(SeqCst), 8);
+    assert_eq!(REQUESTS.load(SeqCst), 9);
+    // An app switch replaces the worker. Known names survive it.
+    let name = "Calendar";
+    let id = unsafe { skydive_launch_begin_named(name.as_ptr(), name.len()) };
+    tokio::task::yield_now().await;
+    assert_eq!(skydive_launch_poll(id, true), 1);
+    assert_eq!(LISTS.load(SeqCst), 2);
     replacement.abort();
     let _ = replacement.await;
 }

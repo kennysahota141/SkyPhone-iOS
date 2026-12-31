@@ -10,7 +10,14 @@ func expect(_ spoken: String, _ commands: [FreeCommand]) {
     precondition(result == commands, "\(spoken) -> \(result)")
 }
 expect("Open YouTube", [.open("YouTube")])
-expect("please open the Calculator app.", [.open("Calculator")])
+expect("please open the Calculator app.", [.open("Calculator app")])
+expect("open WhatsApp", [.open("WhatsApp")])
+expect("okay so open YouTube", [.open("YouTube")])
+expect("open YouTube open YouTube", [.open("YouTube")])
+precondition(FreeCommand.appNames("Calculator app") == ["calculator app", "calculator"])
+precondition(FreeCommand.appNames("What’s app") == ["whats app", "whats"])
+precondition(FreeCommand.appNames("Tick Tock") == ["tiktok", "tick tock"])
+precondition(FreeCommand.hint("open this")?.contains("name") == true && FreeCommand.hint("nice weather today") == nil)
 expect("Can you launch Apple Maps please", [.open("Apple Maps")])
 expect("tap on the Settings", [.tap("Settings", nil)])
 expect("Tap second Reply", [.tap("Reply", 2)])
@@ -32,7 +39,7 @@ expect("Sky open YouTube", [.open("YouTube")])
 expect("Sky phone scroll down", [.scroll(.down)])
 // Conversation, half-understood sequences and empty requests do nothing.
 for quiet in ["", "sky", "hey there", "I will open it later", "the sky is blue today", "yes I am home",
-              "open", "tap", "open YouTube then do a dance", "stopping by later"] { expect(quiet, []) }
+              "open", "tap", "open this", "open it", "open YouTube then do a dance", "stopping by later"] { expect(quiet, []) }
 
 let labels = [ScreenLabel(text: "Settings", x: 0.2, y: 0.1), ScreenLabel(text: "Wi-Fi", x: 0.2, y: 0.3),
               ScreenLabel(text: "Reply", x: 0.2, y: 0.7), ScreenLabel(text: "Reply", x: 0.2, y: 0.5),

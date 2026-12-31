@@ -84,12 +84,82 @@ mod quick_launch {
     }
 
     // iOS can prefix localized names with a direction mark (e.g. WhatsApp).
-    // Speech may insert word spaces. Require a unique full key, never a prefix.
+    // Speech may insert word spaces. See resolve for near matches.
     fn display_key(name: &str) -> String {
         name.chars()
             .filter(|c| !c.is_whitespace() && !matches!(*c, '\u{200e}' | '\u{200f}'))
             .flat_map(char::to_lowercase)
             .collect()
+    }
+
+    // Names on this phone, in memory only. The worker restarts at every app
+    // switch, and listing hundreds of apps can take seconds, so keep them here.
+    type Names = std::collections::HashMap<String, Option<String>>;
+    static NAMES: Mutex<Option<(tokio::time::Instant, Names)>> = Mutex::new(None);
+
+    // A known name, and whether the list is too recent to be worth reading again.
+    fn cached(key: &str) -> (Option<String>, bool) {
+        let Ok(names) = NAMES.lock() else { return (None, false) };
+        let Some((at, names)) = names.as_ref() else { return (None, false) };
+        let age = at.elapsed();
+        let bundle = (age < Duration::from_secs(600)).then(|| resolve(names, key)).flatten();
+        (bundle.map(str::to_owned), age < Duration::from_secs(10))
+    }
+
+    fn remember(names: Option<Names>) {
+        if let Ok(mut slot) = NAMES.lock() { *slot = names.map(|names| (tokio::time::Instant::now(), names)); }
+    }
+
+    fn loose_key(name: &str) -> String {
+        name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    }
+
+    fn distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.chars().enumerate() {
+            let mut diagonal = row[0];
+            row[0] = i + 1;
+            for (j, y) in b.iter().enumerate() {
+                let next = (row[j] + 1).min(row[j + 1] + 1).min(diagonal + usize::from(x != *y));
+                diagonal = row[j + 1];
+                row[j + 1] = next;
+            }
+        }
+        row[b.len()]
+    }
+
+    // Speech rarely matches a display name exactly ("What's app", "Tick tock").
+    // An exact name wins. Otherwise accept a near match only if it is the sole one.
+    fn resolve<'a>(names: &'a Names, key: &str) -> Option<&'a str> {
+        if let Some(entry) = names.get(key) { return entry.as_deref(); }
+        let wanted = loose_key(key);
+        let length = wanted.chars().count();
+        if length < 3 { return None; }
+        let sole = |accept: &dyn Fn(&str) -> bool| -> Result<Option<&'a str>, ()> {
+            let mut found = None;
+            for (name, bundle) in names {
+                if !accept(&loose_key(name)) { continue; }
+                if found.is_some() { return Err(()); }
+                let Some(bundle) = bundle.as_deref() else { return Err(()) };
+                found = Some(bundle);
+            }
+            Ok(found)
+        };
+        let slack = if length >= 8 { 2 } else if length >= 5 { 1 } else { 0 };
+        let tiers: [&dyn Fn(&str) -> bool; 3] = [
+            &|name| name == wanted,
+            &|name| length >= 4 && name.starts_with(&wanted),
+            &|name| slack > 0 && distance(name, &wanted) <= slack,
+        ];
+        for tier in tiers {
+            match sole(tier) {
+                Ok(None) => {}
+                Ok(found) => return found,
+                Err(()) => return None,
+            }
+        }
+        None
     }
 
     /// Queue an installed-app lookup by display name.
@@ -176,10 +246,6 @@ mod quick_launch {
         }
         let Some(owner) = Owner::register() else { return std::future::pending().await };
         let mut client = None;
-        // Cache only visible names on this connection. Preserve ambiguity and
-        // never extend the lifetime on a hit. Suspension drops the worker.
-        let mut names = std::collections::HashMap::<String, Option<String>>::new();
-        let mut refreshed = None::<tokio::time::Instant>;
         loop {
             // Prewarm when first polled. Never replay a possibly delivered
             // command. Discard an interrupted XPC stream before the next use.
@@ -201,44 +267,63 @@ mod quick_launch {
                 finish(id, -2);
                 continue;
             };
-            let status = timeout(Duration::from_millis(2500), async {
-
+            let status = async {
                 let bundle = match &target {
                     Target::Paste(_) => unreachable!(),
-                    Target::Fixed(bundle) => *bundle,
+                    Target::Fixed(bundle) => (*bundle).to_owned(),
                     Target::DisplayName(name) => {
-                        if !refreshed.is_some_and(|at| at.elapsed() < Duration::from_secs(10))
-                            || !names.contains_key(name) {
-                            let Ok(installed) = active.list_apps(false, true, false, false, true).await else {
-                                return -2;
-                            };
-                            names.clear();
+                        let (mut known, recent) = cached(name);
+                        if known.is_none() && !recent {
+                            let listed = timeout(Duration::from_secs(8),
+                                active.list_apps(false, true, false, false, true)).await;
+                            let Ok(Ok(installed)) = listed else { return -2 };
+                            // Preserve ambiguity between apps with the same name.
+                            let mut names = Names::new();
                             for app in installed {
                                 if app.is_hidden || app.is_internal || app.is_app_clip { continue; }
                                 names.entry(display_key(&app.name))
                                     .and_modify(|entry| *entry = None)
                                     .or_insert(Some(app.bundle_identifier));
                             }
-                            refreshed = Some(tokio::time::Instant::now());
+                            remember(Some(names));
+                            known = cached(name).0;
                         }
-                        let Some(Some(bundle)) = names.get(name) else { return -5 };
-                        bundle.as_str()
+                        let Some(bundle) = known else { return -5 };
+                        bundle
                     }
                 };
                 // The request may have expired or been cancelled during lookup.
                 if skydive_launch_poll(id, false) != 0 { return -1; }
-                match active.launch_application(bundle, &[], false, false, None, None, None).await {
-                    Ok(_) => 1,
-                    Err(_) => -3,
+                match timeout(Duration::from_millis(2500),
+                    active.launch_application(&bundle, &[], false, false, None, None, None)).await {
+                    Ok(Ok(_)) => 1,
+                    Ok(Err(_)) => -3,
+                    Err(_) => -4,
                 }
-            }).await.unwrap_or(-4);
-            if matches!(status, -2 | -3 | -4) {
-                client = None;
-                names.clear();
-                refreshed = None;
-            }
+            }.await;
+            if matches!(status, -2 | -3 | -4) { client = None; }
+            // A rejected launch can mean the app was removed or replaced.
+            if status == -3 { remember(None); }
             finish(id, status);
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn spoken_names() {
+        let mut names = Names::new();
+        for name in ["YouTube", "\u{200e}WhatsApp", "TikTok", "Subway Runner", "Call of Duty®", "Notes", "Google",
+                     "Google Translate", "Google Maps", "Cash App", "Snapchat", "TV"] {
+            names.insert(display_key(name), Some(name.to_owned()));
+        }
+        names.insert(display_key("Mail"), None);
+        let find = |spoken: &str| resolve(&names, &display_key(spoken)).map(|n| n.trim_start_matches('\u{200e}').to_owned());
+        for (spoken, app) in [("you tube", "YouTube"), ("What's app", "WhatsApp"), ("tik tok", "TikTok"),
+                              ("subway", "Subway Runner"), ("call of duty", "Call of Duty®"), ("google", "Google"),
+                              ("cash app", "Cash App"), ("snap chats", "Snapchat"), ("tv", "TV")] {
+            assert_eq!(find(spoken).as_deref(), Some(app), "{spoken}");
+        }
+        for unclear in ["goog", "mail", "xy", "this", "camera"] { assert_eq!(find(unclear), None, "{unclear}"); }
     }
 
     #[cfg(test)]

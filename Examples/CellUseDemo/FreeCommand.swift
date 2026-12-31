@@ -24,6 +24,34 @@ enum FreeCommand: Equatable, Sendable {
         return direct.isEmpty ? [.ask(goal)] : direct
     }
 
+    /// Names to try for a spoken app, best first. Only common mishearings.
+    static func appNames(_ spoken: String) -> [String] {
+        let name = spoken.lowercased().replacingOccurrences(of: "’", with: "").replacingOccurrences(of: "'", with: "")
+        let heardAs = ["tick tock": "tiktok", "tic tac": "tiktok", "tick tok": "tiktok", "tic toc": "tiktok",
+                       "insta": "instagram", "snap": "snapchat", "fb": "facebook", "whats up": "whatsapp", "what sap": "whatsapp",
+                       "chat gbt": "chatgpt", "text messages": "messages", "cod": "call of duty", "pub g": "pubg",
+                       "apple music": "music", "google chrome": "chrome", "youtube app": "youtube"]
+        var names = [String]()
+        if let known = heardAs[name] { names.append(known) }
+        names.append(name)
+        // "Calculator app" is Calculator, but Cash App and WhatsApp keep theirs.
+        if name.hasSuffix(" app") { names.append(trim(String(name.dropLast(4)))) }
+        return names.filter { !$0.isEmpty }
+    }
+
+    /// Feedback for speech that was meant as a command but can't run.
+    static func hint(_ spoken: String) -> String? {
+        let words = trim(spoken).lowercased().split(separator: " ")
+        guard let verb = words.first.map(String.init), words.count <= 8 else { return nil }
+        switch verb {
+        case "open", "launch": return "Say the app’s name, like “open YouTube”."
+        case "tap", "click", "press", "select": return "Say the words you see, like “tap Settings”."
+        case "type", "write": return "Say what to type, like “type hello”."
+        case "sky", "skye", "skyphone": return "Say “Sky” and what you want in one sentence."
+        default: return nil
+        }
+    }
+
     private static func trim(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,!?")))
     }
@@ -57,8 +85,9 @@ enum FreeCommand: Equatable, Sendable {
 
     private static func single(_ spoken: String) -> FreeCommand? {
         var text = trim(spoken)
-        for prefix in ["please ", "can you ", "could you "] where text.lowercased().hasPrefix(prefix) {
-            text = trim(String(text.dropFirst(prefix.count)))
+        let fillers = ["please ", "can you ", "could you ", "okay ", "ok ", "hey ", "um ", "uh ", "so ", "now ", "and ", "just ", "yeah ", "yes "]
+        while let filler = fillers.first(where: { text.lowercased().hasPrefix($0) }) {
+            text = trim(String(text.dropFirst(filler.count)))
         }
         func rest(_ prefixes: [String]) -> String? {
             let lower = text.lowercased()
@@ -87,8 +116,12 @@ enum FreeCommand: Equatable, Sendable {
         }
         if var name = rest(["open up ", "open ", "launch "]) {
             if name.lowercased().hasPrefix("the ") { name = String(name.dropFirst(4)) }
-            if name.lowercased().hasSuffix(" app") { name = String(name.dropLast(4)) }
+            // "open YouTube open YouTube": people repeat themselves.
+            if let again = name.range(of: " open ", options: [.caseInsensitive, .backwards]) {
+                name = String(name[again.upperBound...])
+            }
             name = trim(name)
+            guard !["this", "that", "it", "this app", "that app", "app", "it later"].contains(name.lowercased()) else { return nil }
             return name.isEmpty || name.utf8.count > 80 ? nil : .open(name)
         }
         if var label = rest(["tap on ", "tap ", "click on ", "click ", "press on ", "press ", "select "]) {
