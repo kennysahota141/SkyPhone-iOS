@@ -38,7 +38,8 @@ upload)
   work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
   key="$work/key.p8"
-  (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key")
+  # Phones often lose the line breaks when a key is pasted, so rebuild them.
+  (umask 077; python3 Scripts/normalize-p8.py > "$key")
   for destination in export upload; do
     python3 - "$work/$destination.plist" "$destination" <<'PY'
 import os, plistlib, sys
