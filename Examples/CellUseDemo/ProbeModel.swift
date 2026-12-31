@@ -593,8 +593,8 @@ final class ProbeModel {
                 // The ordinary lease can expire independently of continued processing.
                 self.endBackgroundLease()
             }, expired: { [weak self] in
-                guard let self, self.evidence.generation == generation, self.pairing, !self.pairedNow else { return }
-                self.interruptPairing(.backgroundExpired)
+                guard let self, self.evidence.generation == generation else { return }
+                self.continuedPairingEnded()
             })
         }
         pairingTask = Task { [weak self] in
@@ -1208,9 +1208,22 @@ final class ProbeModel {
         pairingTask?.cancel()
     }
 
+    // iOS ends the continued task when its time is up, and also when someone
+    // taps the stop button on the "Pairing with SkyPhone" bar, which covers the
+    // top of the screen on the way to Settings. Either way, finish the walk to
+    // Settings on the ordinary short lease. Approval there is still required,
+    // and the lease's own expiry or Cancel in the app ends the attempt.
+    private func continuedPairingEnded() {
+        guard pairing, !pairedNow, pairingAttempt?.failure == nil else { return }
+        pairingAttempt?.continuedProcessingGranted = false
+        // On screen there is nothing to protect. Leaving again takes a new lease.
+        guard backgrounded || UIApplication.shared.applicationState == .background else { return }
+        beginBackgroundLease(replacingContinued: true)
+    }
+
     private var leaseID: UUID?
-    private func beginBackgroundLease(preflight: Bool = false) {
-        guard !pairingWork.running, backgroundLease == .invalid else { return }
+    private func beginBackgroundLease(preflight: Bool = false, replacingContinued: Bool = false) {
+        guard !pairingWork.running || replacingContinued, backgroundLease == .invalid else { return }
         let generation = evidence.generation
         let id = UUID()
         leaseID = id

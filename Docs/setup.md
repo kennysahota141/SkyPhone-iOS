@@ -36,6 +36,14 @@ Security** on your device and look for [Developer Mode](https://developer.apple.
 
 Preparing developer services for screen and touch is a separate step.
 
+### If “Other Devices” keeps searching
+
+SkyPhone is listed only while it is pairing. Go from **Approve in Settings**
+straight to **Developer Mode**. Leave the **Pairing with SkyPhone** bar at the
+top alone: its stop button cancels pairing. SkyPhone then stays listed for a
+short time only. If it isn’t listed, return to SkyPhone, tap **Retry pairing**
+and go back. If that doesn’t help, turn Wi-Fi off and on in Settings.
+
 ### If Settings says the connection was invalidated
 
 Return to SkyPhone. If it shows **Saving pairing**, let it finish. If the

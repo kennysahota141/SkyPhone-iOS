@@ -44,6 +44,7 @@ struct Work {
     func pairingFailed(_ reason: PairingAttempt.Failure) { _ = pairingAttempt?.fail(reason) }
     func begin(_ preflight: Bool = false) { beginBackgroundLease(preflight:preflight) }
     func end() { endBackgroundLease() }
+    func continuedEnded() { continuedPairingEnded() }
 SWIFT
 source=Examples/CellUseDemo/ProbeModel.swift
 sed -n -e '/^    func cancelPairing()/,/^    }$/p' \
@@ -113,7 +114,35 @@ cat >> "$tmp/Lease.swift" <<'SWIFT'
         stale()
         await Task.yield()
         precondition(app.ends == 5 && app.handlers.count == 5 && continued.pairingAttempt?.failure == nil)
-        print("Pairing lease denial, foreground expiry, save recovery, cancellation and stale callbacks passed")
+        // Stopping the system pairing bar on the way to Settings keeps the same
+        // attempt alive on a short lease, until that lease itself runs out.
+        let stopped = Model()
+        _ = stopped.pairingAttempt?.advance(to:.awaitingApproval)
+        stopped.pairingAttempt?.continuedProcessingGranted = true
+        stopped.pairingWork.running = true
+        stopped.backgrounded = true
+        stopped.continuedEnded()
+        stopped.pairingWork.running = false
+        precondition(app.handlers.count == 6 && stopped.backgroundLease == .granted)
+        precondition(stopped.pairingAttempt?.failure == nil && stopped.pairingTask?.isCancelled == false)
+        precondition(stopped.pairingAttempt?.continuedProcessingGranted == false)
+        app.handlers.last!()
+        for _ in 0..<100 where app.ends == 5 { await Task.yield() }
+        precondition(app.ends == 6 && stopped.pairingAttempt?.failure == .backgroundExpired)
+        let onScreen = Model()
+        _ = onScreen.pairingAttempt?.advance(to:.awaitingApproval)
+        onScreen.pairingWork.running = true
+        onScreen.continuedEnded()
+        precondition(app.handlers.count == 6 && onScreen.pairingAttempt?.failure == nil)
+        app.allow = false
+        let refused = Model()
+        _ = refused.pairingAttempt?.advance(to:.awaitingApproval)
+        refused.pairingWork.running = true
+        refused.backgrounded = true
+        refused.continuedEnded()
+        precondition(refused.pairingAttempt?.failure == .backgroundDenied)
+        app.allow = true
+        print("Pairing lease denial, stopped system bar, foreground expiry, save recovery, cancellation and stale callbacks passed")
     }
 }
 SWIFT

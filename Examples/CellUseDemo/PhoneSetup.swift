@@ -126,6 +126,9 @@ struct PhoneSetup: View {
     private var pairingStep: Bool { stage == .pair || stage == .pairing }
     private var showingMode: Bool { stage == .reveal || (stage == .welcome && modeDisabled) }
     private var compactHeader: Bool { pairingStep || showingMode }
+    private var pairingStopped: Bool {
+        model.pairingAttempt?.failure == .backgroundExpired || model.pairingAttempt?.failure == .backgroundDenied
+    }
     private var deviceName: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
     private var appName: String { Bundle.main.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String ?? "SkyPhone" }
     private var title: String {
@@ -141,7 +144,7 @@ struct PhoneSetup: View {
         case .pairing:
             model.pairingAttempt?.phase == .saving ? "Saving pairing" :
                 (model.advertising ? "Approve in Settings" : "Starting pairing")
-        case .expired: model.pairingAttempt?.failure == .deviceLocked ? "Your device locked" : "Pairing timed out"
+        case .expired: model.pairingAttempt?.failure == .deviceLocked ? "Your device locked" : (pairingStopped ? "Pairing stopped too soon" : "Pairing timed out")
         case .choose: "Which iPhone is this?"
         case .finding: preparingImage ? "Preparing your iPhone" : "Checking your iPhone"
         case .ready: "You’re all set"
@@ -163,6 +166,7 @@ struct PhoneSetup: View {
         case .pairing:
             if model.pairingAttempt?.phase == .saving { return "Finishing the connection. Keep this iPhone unlocked." }
             return !model.advertising ? "Wait until SkyPhone is visible in Settings." : nil
+        case .expired where pairingStopped: return "Tap Retry pairing, then go straight to Settings → Privacy & Security → Developer Mode. Don’t tap the stop button on the “Pairing with SkyPhone” bar. It cancels pairing."
         case .expired: return "Keep this \(deviceName) unlocked. Tap Retry pairing, then return to Settings → Privacy & Security → Developer Mode."
         case .choose: return "Choose only the iPhone you’re holding."
         case .finding:
@@ -417,6 +421,8 @@ struct PhoneSetup: View {
                     Divider()
                     item("3.circle.fill","Return to \(appName)","We’ll check the connection automatically.")
                 }.card()
+                Label("A “Pairing with SkyPhone” bar appears at the top. Leave it alone. Its stop button cancels pairing.",systemImage:"exclamationmark.circle")
+                    .font(.subheadline).foregroundStyle(.secondary)
                 if model.pairingAttempt?.phase == .peerConnected {
                     Text("Finishing pairing…").font(.subheadline)
                 } else if waitingForPeer {
