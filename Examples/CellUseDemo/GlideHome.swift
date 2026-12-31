@@ -201,7 +201,7 @@ struct GlideHome: View {
             case .unavailable: return "Skydive isn’t available for this account right now. Switch accounts or check again later."
             case .unknown: return account.accessFailure?.hint ?? "Couldn’t verify Skydive access. Check your connection and try again."
             case .saveFailed: return "Couldn’t save the access check. Unlock your iPhone and try again."
-            default: return "ChatGPT declined this session (HTTP 403). Check Skydive access again or switch accounts."
+            default: return SkydiveAccessDenied(reason:account.skydiveDenialReason).localizedDescription
             }
         }
         if account.availability == .unavailable {

@@ -8,7 +8,27 @@ struct GlideError: LocalizedError {
 }
 
 struct SkydiveAccessDenied: LocalizedError {
-    var errorDescription: String? { "ChatGPT declined this session (HTTP 403). Check access again or switch accounts." }
+    var reason: String? = nil
+    var errorDescription: String? {
+        "ChatGPT declined this session (HTTP 403). Check access again or switch accounts." +
+        (reason.map { "\n\nChatGPT’s reason: " + $0 } ?? "")
+    }
+
+    // ChatGPT's own words, for this screen only. Never add them to analytics.
+    // Long identifiers and addresses are hidden because people share screenshots.
+    static func reason(in json: [String:Any]?) -> String? {
+        let error = json?["error"] as? [String:Any]
+        let code = error?["code"] as? String ?? error?["type"] as? String ?? json?["code"] as? String
+        let message = error?["message"] as? String ?? json?["detail"] as? String
+        let parts = [message, code.map { "(\($0))" }].compactMap { $0 }
+        guard !parts.isEmpty else { return nil }
+        let text = parts.joined(separator:" ")
+            .replacingOccurrences(of:#"[^\s@]+@[^\s@]+"#,with:"…",options:.regularExpression)
+            .replacingOccurrences(of:#"[A-Za-z0-9-]{24,}"#,with:"…",options:.regularExpression)
+            .components(separatedBy:CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+            .filter { !$0.isEmpty }.joined(separator:" ")
+        return text.count > 220 ? String(text.prefix(220)) + "…" : text
+    }
 }
 
 struct GlideSession: Codable {
@@ -17,6 +37,7 @@ struct GlideSession: Codable {
     let accountID: String?
     let expires: Date?
     var skydiveAccessDenied: Bool? = nil
+    var skydiveDenialReason: String? = nil
 }
 
 // Availability is advisory. Only a live session can authoritatively deny access.
@@ -153,6 +174,7 @@ struct SessionVault: SessionStorage {
     private(set) var busy = false
     var signedIn: Bool { session != nil }
     var skydiveAccessDenied: Bool { session?.skydiveAccessDenied == true }
+    var skydiveDenialReason: String? { skydiveAccessDenied ? session?.skydiveDenialReason : nil }
 
     private(set) var accessFailure: SkydiveAvailability.Failure?
     private(set) var checkingAccess = false
@@ -191,6 +213,7 @@ struct SessionVault: SessionStorage {
         case .unavailable: denialCheck = .unavailable
         case .available:
             current.skydiveAccessDenied = nil
+            current.skydiveDenialReason = nil
             do {
                 try vault.write(current)
             } catch {
@@ -355,7 +378,7 @@ struct SessionVault: SessionStorage {
     func answer(_ sdp: String, width: Int, height: Int, pairedLaunchAvailable: Bool,
                 trace: SessionConnection) async throws -> String {
         trace.stage = .authentication
-        guard !skydiveAccessDenied else { throw SkydiveAccessDenied() }
+        guard !skydiveAccessDenied else { throw SkydiveAccessDenied(reason:skydiveDenialReason) }
         guard !requiresAccessRecheck else { throw GlideError("Check ChatGPT access before starting another session.") }
         if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow < 90 {
             try await renew(current,trace:trace)
@@ -464,6 +487,7 @@ struct SessionVault: SessionStorage {
                 accessFailure = nil
                 denialCheck = nil
                 requestSession.skydiveAccessDenied = true
+                requestSession.skydiveDenialReason = denial.reason
                 session = requestSession
                 do {
                     try vault.write(requestSession)
@@ -498,7 +522,7 @@ struct SessionVault: SessionStorage {
             throw GlideError("SkyPhone couldn’t verify your ChatGPT sign-in. Sign out in Settings, then connect ChatGPT again.")
         case 403 where json?["error"] is [String:Any] || json?["detail"] is String:
             // A proxy or access challenge can also return 403 with an HTML page.
-            throw SkydiveAccessDenied()
+            throw SkydiveAccessDenied(reason:SkydiveAccessDenied.reason(in:json))
         case 403:
             throw GlideError("ChatGPT couldn’t verify this connection (HTTP 403). Try a network where ChatGPT works, then check access again.")
         case 429:

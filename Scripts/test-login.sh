@@ -383,9 +383,24 @@ final class AvailabilityStub: URLProtocol, @unchecked Sendable {
                 precondition((error is SkydiveAccessDenied) == (status == 403 && body.hasPrefix("{")))
             }
         }
+        // The account holder sees ChatGPT's reason, without addresses or long identifiers.
+        for (body, reason) in [
+            (#"{"error":{"code":"plan_required","message":"Upgrade your\n plan."}}"#, "Upgrade your plan. (plan_required)"),
+            (#"{"detail":"Forbidden for me@example.com"}"#, "Forbidden for …"),
+            (#"{"error":{"message":"Account 12345678-1234-1234-1234-123456789012 refused"}}"#, "Account … refused"),
+            (#"{"error":{}}"#, nil),
+        ] as [(String, String?)] {
+            do {
+                _ = try GlideAccount.sessionAnswer(from:Data(body.utf8),status:403)
+                fatalError("Expected a refusal")
+            } catch {
+                precondition((error as? SkydiveAccessDenied)?.reason == reason, body)
+                precondition(error.localizedDescription.contains("ChatGPT’s reason") == (reason != nil))
+            }
+        }
         let legacy = Data(#"{"access":"fixture"}"#.utf8)
         var stored = try JSONDecoder().decode(GlideSession.self,from:legacy)
-        precondition(stored.skydiveAccessDenied == nil)
+        precondition(stored.skydiveAccessDenied == nil && stored.skydiveDenialReason == nil)
         stored.skydiveAccessDenied = true
         let roundTrip = try JSONDecoder().decode(GlideSession.self,from:JSONEncoder().encode(stored))
         precondition(roundTrip.skydiveAccessDenied == true)
