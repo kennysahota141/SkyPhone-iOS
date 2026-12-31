@@ -78,7 +78,10 @@ run on the iPhone with Apple's Speech, Vision and Foundation Models frameworks.
 Say “open YouTube”, “tap Settings”, “scroll down”, “type hello” or “go home”.
 Start larger requests with “Sky”; these need Apple Intelligence. It taps
 visible text only, not icons. The on-device model never taps Send, Buy, Delete
-and similar buttons by itself. Say “stop” to cancel or “stop listening” to end.
+and similar buttons by itself. To use a stronger model that sees the screen,
+tap **AI** and add your own key for Gemini, Groq, OpenRouter, OpenAI or Claude.
+The key is saved in the Keychain. Each “Sky” request then sends your words and
+one screenshot per step to that company. Say “stop” to cancel or “stop listening” to end.
 
 ### While an agent runs
 

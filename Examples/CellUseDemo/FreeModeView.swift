@@ -6,6 +6,8 @@ struct FreeModeView: View {
     let session: FreeSession
     @State private var vpnChoice = VPNChoice(.tap)
     @Environment(\.dismiss) private var dismiss
+    @State private var choosingAI = false
+    private let settings = AISettings.shared
     private let blue = Color(red: 0.14, green: 0.35, blue: 0.88)
 
     private struct Example: Identifiable {
@@ -19,7 +21,8 @@ struct FreeModeView: View {
         Example("Scroll down", "Also up, swipe left, swipe right"),
         Example("Type hello", "Tap a text box first"),
         Example("Go home", "Also go back, volume up"),
-        Example("Sky, find lofi music on YouTube", "Bigger requests use Apple’s AI"),
+        Example("Sky, find lofi music on YouTube", "Bigger requests use AI"),
+        Example("Sky, what’s on my screen?", "Needs Gemini or another online AI"),
         Example("Stop listening", "Ends the session"),
     ]
 
@@ -52,6 +55,16 @@ struct FreeModeView: View {
                     if session.recording {
                         Text("Say “open” and an app name, or go to any app and talk.").font(.callout.weight(.semibold))
                     }
+                    Button { choosingAI = true } label: {
+                        HStack {
+                            Label("AI", systemImage: "sparkles").font(.headline)
+                            Spacer()
+                            Text(settings.brain?.provider.name ?? (settings.provider == .apple ? settings.provider.name : "Finish \(settings.provider.name) setup"))
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
+                        }
+                        .padding(18).background(blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 22))
+                    }.buttonStyle(.plain).accessibilityIdentifier("free.ai")
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Say things like").font(.headline)
                         ForEach(Self.examples) { example in
@@ -60,7 +73,7 @@ struct FreeModeView: View {
                                 Text(example.detail).font(.footnote).foregroundStyle(.secondary)
                             }
                         }
-                        if let problem = FreeBrain.problem {
+                        if settings.brain == nil, let problem = FreeBrain.problem {
                             Label(problem, systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
                         }
                     }
@@ -71,7 +84,8 @@ struct FreeModeView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 10) {
-                    Text("Your voice and screen stay on this iPhone. It can make mistakes, so watch what it does.")
+                    Text(settings.brain.map { "Your voice stays on this iPhone. “Sky” requests share your words and screen with \($0.provider.name). Watch what it does." }
+                         ?? "Your voice and screen stay on this iPhone. It can make mistakes, so watch what it does.")
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     Button {
                         if session.active { session.stop() }
@@ -91,6 +105,7 @@ struct FreeModeView: View {
                 }
             }
             .inlineVPNChoice(vpnChoice)
+            .sheet(isPresented: $choosingAI) { AIChoiceView() }
         }
     }
 }

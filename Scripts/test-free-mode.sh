@@ -54,7 +54,25 @@ precondition(match("reply", 1) == .one(labels[3]) && match("reply", 2) == .one(l
 precondition(match("camera") == .none && match("!!") == .none && match("ok") == .none)
 for risky in ["Send", "Buy Now", "Delete Photo", "Sign Out", "Allow Once", "Turn Off"] { precondition(LabelMatch.needsOwner(risky), risky) }
 for safe in ["Search", "Library", "Settings", "Home"] { precondition(!LabelMatch.needsOwner(safe), safe) }
+@MainActor func reply(_ text: String) -> CloudAction? { .parse(text, labels: labels) }
+@MainActor func check() {
+    precondition(reply(#"{"action":"open","text":"YouTube"}"#) == .run(.open("YouTube")))
+    precondition(reply(#"{"action":"tap","id":2}"#) == .tapLabel(labels[1]))
+    precondition(reply(#"{"action":"tap","id":"1"}"#) == .tapLabel(labels[0]))
+    precondition(reply(#"{"action":"tap","x":500,"y":300}"#) == .tapPoint(x: 0.5, y: 0.3))
+    precondition(reply(#"{"action":"tap","x":0.5,"y":0.3}"#) == .tapPoint(x: 0.5, y: 0.3))
+    precondition(reply("<think>{maybe} {\"action\":\"home\"}</think>```json\n{\"action\":\"answer\",\"text\":\"A \\\"red\\\" {car}\"}\n```") == .say("A \"red\" {car}"))
+    precondition(reply(#"{"action":"scroll_down"}"#) == .run(.scroll(.down)) && reply(#"{"action":"done"}"#) == .done(""))
+    for bad in ["", "tap the button", "{}", #"{"action":"buy"}"#, #"{"action":"tap","id":99}"#, #"{"action":"tap","id":0}"#,
+                #"{"action":"tap","x":500,"y":5}"#, #"{"action":"tap","x":-5,"y":300}"#, #"{"action":"type","text":" "}"#,
+                #"{"action":"open""#] { precondition(reply(bad) == nil, bad) }
+    let send = [ScreenLabel(text: "Send", x: 0.9, y: 0.9), ScreenLabel(text: "search", x: 0.88, y: 0.93)]
+    precondition(CloudAction.risky(x: 0.95, y: 0.91, labels: send) != nil && CloudAction.risky(x: 0.2, y: 0.91, labels: send) == nil)
+    precondition(CloudAction.canSubmit(send) && !CloudAction.canSubmit([send[0]]) && !CloudAction.canSubmit(labels))
+}
+check()
+print("Online AI replies passed: actions, positions, bad replies, risky buttons and submit rules.")
 print("Free voice commands passed: parsing, ignored conversation, label matching and owner-only actions.")
 SWIFT
-swiftc -swift-version 6 Examples/CellUseDemo/FreeCommand.swift "$tmp/main.swift" -o "$tmp/check"
+swiftc -swift-version 6 Examples/CellUseDemo/{FreeCommand,CloudStep}.swift "$tmp/main.swift" -o "$tmp/check"
 "$tmp/check"

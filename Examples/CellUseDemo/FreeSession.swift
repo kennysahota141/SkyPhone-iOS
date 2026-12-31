@@ -33,8 +33,41 @@ private struct SpeechUpdate: Sendable {
     let ended: Bool
 }
 
+/// Reads answers aloud with the iPhone's own voice.
+@MainActor private final class AnswerVoice: NSObject, AVSpeechSynthesizerDelegate {
+    private let voice = AVSpeechSynthesizer()
+    private var finished: (@MainActor () -> Void)?
+
+    override init() {
+        super.init()
+        voice.delegate = self
+    }
+
+    func say(_ text: String, finished: @escaping @MainActor () -> Void) {
+        stop()
+        self.finished = finished
+        voice.speak(AVSpeechUtterance(string: text))
+    }
+
+    func stop() {
+        finished = nil
+        if voice.isSpeaking { voice.stopSpeaking(at: .immediate) }
+    }
+
+    private func ended() {
+        let callback = finished
+        finished = nil
+        callback?()
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.ended() }
+    }
+}
+
 /// Voice control without an account. Speech, screen text and planning all stay
-/// on this iPhone. Every action needs a fresh screen from the paired session.
+/// on this iPhone, unless the owner adds a key for an online model and agrees to
+/// share the screen for "Sky" requests. Every action needs a fresh screen from the paired session.
 @MainActor @Observable final class FreeSession {
     enum State { case off, connecting, listening, working }
     private(set) var state = State.off
@@ -66,6 +99,9 @@ private struct SpeechUpdate: Sendable {
     @ObservationIgnored private var quickFailures = 0
     @ObservationIgnored private var lastCommand = 0.0
     @ObservationIgnored private var announced = false
+    @ObservationIgnored private let voice = AnswerVoice()
+    @ObservationIgnored private var talkingUntil = 0.0
+    @ObservationIgnored private var recent = [String]()
     @ObservationIgnored private var lastAction = Date.distantPast
     private static let idleLimit = 600.0
     private var now: Double { ProcessInfo.processInfo.systemUptime }
@@ -172,6 +208,9 @@ private struct SpeechUpdate: Sendable {
         updates?.cancel(); updates = nil
         noteTimer?.cancel(); noteTimer = nil
         launcher.cancelLaunch()
+        voice.stop()
+        talkingUntil = 0
+        recent = []
         turn += 1
         sink?.finish(); sink = nil
         feed.use(nil)
@@ -280,7 +319,7 @@ private struct SpeechUpdate: Sendable {
     }
 
     private func listen() {
-        guard recording || state == .listening, let recognizer, let sink else { return }
+        guard recording, now >= talkingUntil, let recognizer, let sink else { return }
         recognition?.cancel()
         turn += 1
         hearing = ""
@@ -322,6 +361,11 @@ private struct SpeechUpdate: Sendable {
         guard let model, model.session?.id == device.id else {
             stop("Phone control disconnected. Tap Start to reconnect.")
             return
+        }
+        // Never listen to SkyPhone's own voice.
+        if talkingUntil > 0 {
+            guard now >= talkingUntil else { return }
+            stopTalking()
         }
         if !hearing.isEmpty {
             // Steady background talk must not hold a command back forever.
@@ -384,6 +428,24 @@ private struct SpeechUpdate: Sendable {
             guard let self, self.recording else { return }
             self.activity.update(.sharing)
         }
+    }
+
+    private func answer(_ text: String) {
+        show(.reply, text)
+        guard AISettings.shared.speaks else { return }
+        talkingUntil = now + 45
+        turn += 1
+        hearing = ""
+        feed.use(nil)
+        recognition?.cancel(); recognition = nil
+        voice.say(String(text.prefix(400))) { [weak self] in self?.stopTalking() }
+    }
+
+    private func stopTalking() {
+        guard talkingUntil > 0 else { return }
+        talkingUntil = 0
+        voice.stop()
+        listen()
     }
 
     // MARK: Acting
@@ -550,6 +612,7 @@ private struct SpeechUpdate: Sendable {
     // MARK: Larger requests
 
     private func plan(_ goal: String) async throws {
+        if let brain = AISettings.shared.brain { try await plan(goal, with: brain); return }
         if let problem = FreeBrain.problem { throw GlideError(problem) }
         var done = [String]()
         var last: FreeCommand?
@@ -601,5 +664,96 @@ private struct SpeechUpdate: Sendable {
             }
         }
         show(.help, "That’s as far as I can go. Tell me the next step.")
+    }
+
+    private func plan(_ goal: String, with brain: CloudBrain) async throws {
+        var done = [String]()
+        var last: CloudAction?
+        var repeats = 0, mistakes = 0
+        func remember(_ outcome: String) {
+            recent.append("owner: \(goal.prefix(120)) / you: \(outcome.prefix(160))")
+            recent = Array(recent.suffix(4))
+        }
+        for _ in 0..<14 {
+            var labels = [ScreenLabel]()
+            var picture: Data?
+            // Never send SkyPhone's own screen.
+            if model?.backgrounded == true {
+                status = "Looking at your screen…"
+                let (frame, _) = try await screen()
+                labels = Array(try await ScreenReader.read(frame).prefix(120))
+                picture = await CloudBrain.picture(frame)
+                guard picture != nil else { throw GlideError("I couldn’t read your screen.") }
+            }
+            status = "Thinking…"
+            let reply = try await brain.next(goal: goal, done: done, recent: recent, labels: labels, picture: picture)
+            try Task.checkCancellation()
+            guard let action = CloudAction.parse(reply, labels: labels) else {
+                mistakes += 1
+                guard mistakes < 3 else { throw GlideError("The AI’s answer didn’t make sense. Try again, or pick another model.") }
+                done.append("your last reply was not valid, reply with one JSON object")
+                continue
+            }
+            repeats = action == last ? repeats + 1 : 0
+            last = action
+            guard repeats < 3 else { answer("I got stuck. Tell me the next step."); return }
+            switch action {
+            case .say(let text):
+                remember(text)
+                answer(text)
+                return
+            case .done(let text):
+                remember(text.isEmpty ? "finished" : text)
+                answer(text.isEmpty ? "Done." : text)
+                return
+            case .tapLabel(let label):
+                guard !LabelMatch.needsOwner(label.text) else {
+                    answer("Say “tap \(label.text)” if you want that.")
+                    return
+                }
+                status = "Tapping \(label.text)…"
+                // The model takes a moment. Tap only if the text is still there.
+                let (frame, geometry) = try await screen()
+                let current = try await ScreenReader.read(frame).first {
+                    LabelMatch.plain($0.text) == LabelMatch.plain(label.text) && abs($0.x - label.x) < 0.06 && abs($0.y - label.y) < 0.04
+                }
+                if let current {
+                    try await deliver(.tap(x: current.x, y: current.y), geometry)
+                    done.append("tapped “\(label.text.prefix(40))”")
+                } else { done.append("“\(label.text.prefix(40))” moved before the tap, look again") }
+            case .tapPoint(let x, let y):
+                if let label = CloudAction.risky(x: x, y: y, labels: labels) {
+                    answer("Say “tap \(label.text)” if you want that.")
+                    return
+                }
+                guard model?.backgrounded == true else { done.append("open an app first"); continue }
+                status = "Tapping…"
+                let (_, geometry) = try await screen()
+                try await deliver(.tap(x: x, y: y), geometry)
+                done.append("tapped the point \(Int(x * 1000)),\(Int(y * 1000))")
+            case .run(let command):
+                if case .returnKey = command, !CloudAction.canSubmit(labels) {
+                    answer("Say “press enter” if you want me to send it.")
+                    return
+                }
+                do { try await perform(command) }
+                catch let error as GlideError {
+                    done.append("that failed: \(error.message)")
+                    mistakes += 1
+                    guard mistakes < 3 else { throw error }
+                    continue
+                }
+                switch command {
+                case .open(let name): done.append("opened \(name)")
+                case .type(let text): done.append("typed “\(text.prefix(60))”")
+                case .scroll(let direction): done.append("scrolled \(direction.rawValue)")
+                case .swipe(let direction): done.append("swiped \(direction.rawValue)")
+                case .returnKey: done.append("pressed enter")
+                case .home: done.append("went to the Home Screen")
+                default: done.append("went back")
+                }
+            }
+        }
+        answer("That’s as far as I can go. Tell me the next step.")
     }
 }
