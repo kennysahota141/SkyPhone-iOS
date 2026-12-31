@@ -26,7 +26,7 @@ enum PhoneSetupRecovery: String {
         switch self {
         case .none: ""
         case .vpn: "SkyPhone needs a local connection for phone control. Resume setup to review the VPN request."
-        case .verification: "SkyPhone found this iPhone but couldn’t verify the connection. Keep it unlocked with Wi-Fi on and reconnect using your saved pairing."
+        case .verification: "SkyPhone found this iPhone but couldn’t verify the connection. Keep it unlocked with Wi-Fi on and reconnect using your saved pairing. No Wi-Fi? Tap Use cellular data on the home screen."
         case .pairAgain: "This iPhone rejected the saved pairing. Pair again in Developer Mode."
         }
     }
@@ -154,7 +154,7 @@ struct PhoneSetup: View {
         case .welcome:
             if modeDisabled { return modeDetail }
             if recovery == .pairAgain { return recovery.guidance }
-            return returning ? "SkyPhone will use your saved pairing. Keep your iPhone unlocked and Wi-Fi on." : "SkyPhone needs a local connection to see your screen and tap for you. You choose when to share with OpenAI."
+            return returning ? "SkyPhone will use your saved pairing. Keep your iPhone unlocked and Wi-Fi on. No Wi-Fi? Close this and tap Use cellular data." : "SkyPhone needs a local connection to see your screen and tap for you. You choose when to share with OpenAI. Use Wi-Fi for this first setup. After that, cellular data works too."
         case .reveal:
             return discoveryStatus == .denied ? "SkyPhone needs access to find this iPhone." : modeDetail
         case .preparingPairing: return nil

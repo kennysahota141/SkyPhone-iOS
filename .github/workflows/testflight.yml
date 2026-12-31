@@ -59,6 +59,8 @@ jobs:
             sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Test the cellular start
+        run: bash Scripts/test-cellular-startup.sh
       - name: Compile the app
         run: bash Scripts/testflight.sh archive
       - name: Sign and upload to TestFlight

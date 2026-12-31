@@ -132,6 +132,13 @@ struct GlideHome: View {
         return problem.isEmpty ? !live.message.isEmpty : restoreFailed
     }
 
+    private var offerCellular: Bool {
+        hasPhone && recovery != .pairAgain && account.signedIn && !account.busy && !account.checkingAccess &&
+        !needsInitialCheck && !account.skydiveAccessDenied && !account.needsAccessDecision &&
+        !account.requiresAccessRecheck && !showVPNWarning && cellularStep == nil &&
+        !live.active && reconnect == nil && !setup
+    }
+
     private var accessConfirmation: some View {
         Label("Skydive access confirmed",systemImage:"checkmark.circle.fill")
             .font(.subheadline.weight(.semibold))
@@ -347,6 +354,53 @@ struct GlideHome: View {
         }
     }
 
+    // Without Wi-Fi the local link has to start while data is off. Offer that
+    // for failures where the phone was not reached, never for a rejected pairing.
+    private func offersCellularStart(after error: Error) async -> Bool {
+        guard let id = UserDefaults.standard.string(forKey:"glide.lastPhone") else { return false }
+        switch error {
+        case DiscoveryIssue.verificationFailed:
+            guard CellularStartup.eligible(await model.verification(for:id)?.1) else { return false }
+        case DiscoveryIssue.noResponse: break
+        case GlideReconnectError.unavailable:
+            switch model.lastFailure {
+            case .peerAuthenticationFailed, .pairingRejected, .needsPairing, .corruptPairingRecord,
+                 .developerImageUnavailable, .developerImageIncompatible, .developerModeDisabled,
+                 .deviceLocked, .localNetworkDenied: return false
+            default: break
+            }
+        default: return false
+        }
+        guard await CellularStartup.Path.sample() == .cellular else { return false }
+        return !Task.isCancelled && phase == .active && !model.backgrounded &&
+            model.localConnection.status == .connected && !live.active
+    }
+
+    // The owner can choose the cellular start directly instead of waiting for
+    // a Wi-Fi attempt to fail. This only prepares the VPN and shows the steps.
+    private func startOnCellular() {
+        guard cellularStep == nil, reconnect == nil, !live.active, phase == .active, hasPhone,
+              account.signedIn, !account.busy, !account.checkingAccess, !account.skydiveAccessDenied,
+              !account.needsAccessDecision, !needsInitialCheck else { return }
+        guard sawGuide else { sharingGuide = true; return }
+        problem = ""
+        restoreFailed = false
+        cellularMessage = ""
+        live.clearSessionMessage()
+        reconnect = Task { @MainActor in
+            defer { reconnect = nil }
+            do {
+                try await model.connectLocalVPN { await vpnChoice.confirm() }
+                guard !Task.isCancelled, phase == .active, !model.backgrounded else { return }
+                recovery = .none
+                cellularStep = .pause
+            } catch {
+                guard !Task.isCancelled, !(error is CancellationError) else { return }
+                recovery = .vpn
+            }
+        }
+    }
+
     private func startSession(checkNotifications: Bool = true) {
         guard cellularStep == nil, canStart else { return }
         if !sawGuide {
@@ -393,19 +447,14 @@ struct GlideHome: View {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
                 SkyPhoneAnalytics.gate(.blocked, reason:.restoreFailed)
                 defer { restoreFailed = !problem.isEmpty && !Task.isCancelled }
+                // Only persist a failure after ruling out cellular recovery.
+                if await offersCellularStart(after:error) {
+                    cellularMessage = ""
+                    cellularStep = .pause
+                    return
+                }
+                guard !Task.isCancelled else { return }
                 if let issue = error as? DiscoveryIssue {
-                    if issue == .verificationFailed,
-                       let id = UserDefaults.standard.string(forKey:"glide.lastPhone"),
-                       CellularStartup.eligible(await model.verification(for:id)?.1),
-                       await CellularStartup.Path.sample() == .cellular,
-                       !Task.isCancelled, phase == .active, !model.backgrounded,
-                       model.localConnection.status == .connected, !live.active {
-                        cellularMessage = ""
-                        cellularStep = .pause
-                        return
-                    }
-                    // Only persist a failure after ruling out cellular recovery.
-                    guard !Task.isCancelled else { return }
                     if let step = PhoneSetupRecovery(issue:issue) { recovery = step }
                     else { problem = issue.guidance }
                     return
@@ -413,7 +462,7 @@ struct GlideHome: View {
                 switch error as? GlideReconnectError {
                 case .pairing, .choose: setup = true
                 case .tunnel: recovery = .vpn
-                case .network: problem = "Check Wi-Fi and SkyPhone’s Local Network permission, then try again."
+                case .network: problem = "Check SkyPhone’s Local Network permission, then try again. No Wi-Fi? Tap Use cellular data."
                 case .busy: problem = "Phone control is busy. Try again in a moment."
                 default:
                     switch model.lastFailure {
@@ -425,7 +474,7 @@ struct GlideHome: View {
                     case .developerModeDisabled: problem = "Turn on Developer Mode in Settings under Privacy & Security."
                     case .secureConnectionFailed: recovery = .verification
                     case .deviceLocked: problem = "Unlock this iPhone and try again."
-                    default: problem = "SkyPhone couldn’t reach this iPhone. Check Wi-Fi and tap Start to retry."
+                    default: problem = "SkyPhone couldn’t reach this iPhone. Tap Start to retry. No Wi-Fi? Tap Use cellular data."
                     }
                 }
             }
@@ -685,6 +734,14 @@ struct GlideHome: View {
                             }.frame(minHeight:44)
                         }
                     }
+                }
+                if offerCellular {
+                    Button(action:startOnCellular) {
+                        Label("Use cellular data",systemImage:"antenna.radiowaves.left.and.right")
+                    }
+                    .frame(minHeight:44)
+                    .accessibilityHint("Starts phone control without Wi-Fi.")
+                    .accessibilityIdentifier("session.useCellular")
                 }
                 if !live.active && choosingLogin {
                     Button("Sign in with a code instead") { startLogin(usingCode:true) }

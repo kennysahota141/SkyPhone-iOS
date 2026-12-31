@@ -15,7 +15,22 @@ cat >> "$tmp/tests.swift" <<'SWIFT'
     static var path = CellularStartup.Path.unknown
     enum Phase { case active, background }
     enum Status { case connected, disconnected }
-    enum GlideReconnectError: Error { case tunnel }
+    enum GlideReconnectError: Error { case tunnel, unavailable, pairing }
+    enum DiscoveryIssue: Error { case verificationFailed, verificationRejected, noResponse }
+    enum Failure { case peerAuthenticationFailed, pairingRejected, needsPairing, corruptPairingRecord
+        case developerImageUnavailable, developerImageIncompatible, developerModeDisabled
+        case deviceLocked, localNetworkDenied, secureConnectionFailed }
+    enum Recovery { case none, vpn, verification }
+    var recovery = Recovery.verification, lastFailure: Failure?, verified: String? = "timeout"
+    var hasPhone = true, sawGuide = true, sharingGuide = false, vpnFails = false, vpnStarts = 0
+    var vpnChoice: Fixture { self }
+    func confirm() async -> Bool { true }
+    func clearSessionMessage() {}
+    func verification(for id: String) async -> (Int, String)? { verified.map { (1, $0) } }
+    func connectLocalVPN(confirmSwitch: @MainActor () async -> Bool) async throws {
+        vpnStarts += 1
+        if vpnFails { throw GlideReconnectError.tunnel }
+    }
     var phase = Phase.active, status = Status.connected
     var cellularStep: CellularStartup? = .pause
     var cellularMessage = "", problem = ""
@@ -92,6 +107,52 @@ cat >> "$tmp/tests.swift" <<'SWIFT'
             await f.tap(.cellular)
             precondition(f.starts == 0 && !f.hasSession && f.cellularStep == nil, reason)
             if reason == "stale" { precondition(f.restoreFailed) }
+        }
+        // Offered only on cellular, and only when the phone was not reached.
+        UserDefaults.standard.set("phone",forKey:"glide.lastPhone")
+        defer { UserDefaults.standard.removeObject(forKey:"glide.lastPhone") }
+        func offered(_ error: Error, _ path: Path = .cellular, _ edit: (Fixture) -> Void = { _ in }) async -> Bool {
+            let f = Fixture()
+            Fixture.path = path
+            edit(f)
+            return await f.offersCellularStart(after:error)
+        }
+        for error in [DiscoveryIssue.noResponse, DiscoveryIssue.verificationFailed, GlideReconnectError.unavailable] as [Error] {
+            let cellular = await offered(error), onWiFi = await offered(error,.wifi)
+            let away = await offered(error,.cellular) { $0.phase = .background }
+            precondition(cellular && !onWiFi && !away)
+        }
+        for error in [DiscoveryIssue.verificationRejected, GlideReconnectError.pairing, GlideReconnectError.tunnel] as [Error] {
+            let shown = await offered(error)
+            precondition(!shown)
+        }
+        let locked = await offered(GlideReconnectError.unavailable,.cellular) { $0.lastFailure = .deviceLocked }
+        let refused = await offered(DiscoveryIssue.verificationFailed,.cellular) { $0.verified = "failed" }
+        precondition(!locked && !refused)
+        // The button prepares the VPN, then the same steps start one session.
+        let direct = Fixture()
+        direct.cellularStep = nil
+        direct.startOnCellular()
+        await direct.reconnect?.value
+        precondition(direct.cellularStep == .pause && direct.vpnStarts == 1 && direct.recovery == .none && direct.starts == 0)
+        await direct.tap(.offline)
+        await direct.tap(.cellular)
+        precondition(direct.starts == 1 && direct.reusable)
+        let noVPN = Fixture()
+        noVPN.cellularStep = nil
+        noVPN.vpnFails = true
+        noVPN.startOnCellular()
+        await noVPN.reconnect?.value
+        precondition(noVPN.cellularStep == nil && noVPN.recovery == .vpn)
+        for block in ["signedOut","guide","noPhone"] {
+            let f = Fixture()
+            f.cellularStep = nil
+            if block == "signedOut" { f.signedIn = false }
+            if block == "guide" { f.sawGuide = false }
+            if block == "noPhone" { f.hasPhone = false }
+            f.startOnCellular()
+            await f.reconnect?.value
+            precondition(f.vpnStarts == 0 && f.cellularStep == nil && f.sharingGuide == (block == "guide"),block)
         }
         print("Cellular startup passed: path selection, retry eligibility, offline control, explicit voice, cancellation, failure and stale-state guards.")
     }

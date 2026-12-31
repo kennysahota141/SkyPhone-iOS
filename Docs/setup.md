@@ -66,6 +66,8 @@ service-readiness check requires it; renew signing when required by your account
 
 - Keep the phone unlocked, Developer Mode enabled and the local tunnel active.
 - For the reference demo, keep Wi-Fi enabled and portrait rotation locked.
+- Without Wi-Fi, tap **Use cellular data** on the home screen after the first setup.
+  Turn on Airplane Mode, tap **Connect**, turn data back on, then tap **Start sharing**.
 - Use the tunnel's actual **Device IP**. The tested external configuration was
   Device IP `10.7.0.1/32`, Tunnel IP `10.7.1.1/32`.
 - The native control loop runs on the iPhone without a connected computer.

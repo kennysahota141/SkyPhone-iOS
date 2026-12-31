@@ -81,7 +81,7 @@ struct CellularStartupView: View {
                             .font(.title2.bold()).accessibilityAddTraits(.isHeader)
                         Text(ready
                              ? "Turn off Airplane Mode or turn Cellular Data back on. Wait for a data connection, then tap Start sharing."
-                             : "In Control Center, turn on Airplane Mode and keep Wi-Fi off. Come back and tap Retry connection while still offline.")
+                             : "SkyPhone’s local link can’t start while cellular data is in use. In Control Center, turn on Airplane Mode and keep Wi-Fi off. Come back and tap Connect. You’ll turn data back on in the next step.")
                         if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.secondary) }
                         Spacer(minLength:16)
                         Text(ready
@@ -89,7 +89,7 @@ struct CellularStartupView: View {
                              : "Airplane Mode interrupts calls. You can turn off Cellular Data instead, or join Wi-Fi.")
                             .font(.footnote).foregroundStyle(.secondary)
                         Button(action:proceed) {
-                            Text(working ? "Checking…" : ready ? "Start sharing" : "Retry connection")
+                            Text(working ? "Checking…" : ready ? "Start sharing" : "Connect")
                                 .font(.headline).frame(maxWidth:.infinity,minHeight:44)
                         }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).disabled(working)
                     }.multilineTextAlignment(.center).padding(22)
