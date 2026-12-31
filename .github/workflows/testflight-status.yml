@@ -1,0 +1,20 @@
+name: TestFlight status
+# Read-only. Asks Apple whether recent builds are ready for testers.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'com.hxppy.skyphone' }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: python3 Scripts/testflight-status.py
