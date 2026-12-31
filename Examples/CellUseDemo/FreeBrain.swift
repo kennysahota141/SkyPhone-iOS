@@ -1,3 +1,4 @@
+import DeviceHubClient
 import DeviceHubMedia
 import Foundation
 import FoundationModels
