@@ -9,8 +9,10 @@ PLISTS = ("Config/Info.plist", "Config/Activity.plist", "Templates/EmbeddedTunne
 KEY = re.compile(r"(<key>CFBundleVersion</key><string>)[^<]*(</string>)")
 
 number = sys.argv[1]
-if not re.fullmatch(r"\d+(\.\d+){0,2}", number):
-    raise SystemExit("Build number must be one to three whole numbers separated by dots.")
+# Same rule as DiagnosticWireContext.isValidBuildNumber in DeviceHubKit. App Store
+# Connect also takes dots, but then the app cannot prepare its connection (NET-01).
+if not re.fullmatch(r"[0-9]{1,18}", number):
+    raise SystemExit("Build number must be one whole number, digits only.")
 for name in PLISTS:
     path = ROOT / name
     text, count = KEY.subn(rf"\g<1>{number}\g<2>", path.read_text())

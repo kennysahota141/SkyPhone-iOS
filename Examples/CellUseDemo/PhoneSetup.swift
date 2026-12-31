@@ -847,7 +847,7 @@ struct PhoneSetup: View {
             journey.record(.step(.connected))
             await model.prepare()
             guard !Task.isCancelled else { return }
-            guard model.initialized else { journey.record(.blocked(.networkUnavailable)); fail("Turn on Wi-Fi and allow Local Network in SkyPhone’s settings.",settings:true); return }
+            guard model.initialized else { journey.record(.blocked(.networkUnavailable)); fail("SkyPhone couldn’t start its connection service. Close SkyPhone completely, open it and try again." + (model.startupFault.map { "\n\nDetails: " + $0 } ?? "")); return }
             model.startDiscovery()
             if forcePair {
                 // Only an explicit request for a new attempt may skip the walkthrough.

@@ -37,11 +37,14 @@ jobs:
     timeout-minutes: 120
     env:
       BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'com.hxppy.skyphone' }}
-      BUILD_NUMBER: 116.${{ github.run_number }}.${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # Digits only: the connection code refuses to start with any other build
+      # number. Each run, and each retry of a run, is higher than the last.
+      - name: Choose the build number
+        run: echo "BUILD_NUMBER=$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))" >> "$GITHUB_ENV"
       - name: Check Apple secrets are set
         if: inputs.upload
         env:

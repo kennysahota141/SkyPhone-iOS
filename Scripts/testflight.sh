@@ -61,6 +61,9 @@ PY
         codesign -d --entitlements - --xml "$code" 2>/dev/null > "$work/entitlements.plist"
         grep -q packet-tunnel-provider "$work/entitlements.plist" || {
           echo "::error::Network Extensions is missing from $(basename "$code"). Turn it on for its App ID." >&2; exit 1; }
+        # The Keychain, which holds the pairing and sign-in, needs this one.
+        grep -q '<key>application-identifier</key>' "$work/entitlements.plist" || {
+          echo "::error::$(basename "$code") is signed without an application identifier." >&2; exit 1; }
       done
     fi
   done

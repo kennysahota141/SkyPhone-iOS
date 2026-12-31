@@ -128,6 +128,8 @@ final class ProbeModel {
     private(set) var inputReady = false
     private(set) var inputRevision: UInt64 = 0
     private(set) var initialized = false
+    // Error type and code only, so a start-up fault is not mistaken for Wi-Fi.
+    private(set) var startupFault: String?
     private(set) var backgrounded = false
     @ObservationIgnored private(set) var previousFrameTime = Date.distantPast
     @ObservationIgnored var liveFrameSignal: AsyncStream<Void>.Continuation?
@@ -461,10 +463,13 @@ final class ProbeModel {
             client = try makeClient(nil, pairingHostName)
             devices = try await client!.pairedDevices()
             initialized = true
+            startupFault = nil
             message = "Keep LocalDevVPN enabled. Your saved pairing will be verified through the selected route."
             await refreshRouteDiagnostics()
             startDiscovery()
         } catch {
+            let fault = error as NSError
+            startupFault = "\(fault.domain) \(fault.code)"
             message = "Could not prepare the connection. Check the Device IP and bundled runtime."
         }
     }
