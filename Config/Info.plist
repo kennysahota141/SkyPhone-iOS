@@ -23,7 +23,7 @@
   <key>UIBackgroundModes</key><array><string>audio</string><string>processing</string><string>screen-capture</string></array>
   <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).probe.*</string></array>
   <key>NSCameraUsageDescription</key><string>SkyPhone AI uses a video library for live screen sharing. Screen sharing does not use your camera. You can deny camera access.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Listen to your voice commands. Free voice control keeps audio on this iPhone. A ChatGPT session sends it to OpenAI.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Listen to your voice commands. Simple commands keep audio on this iPhone. Gemini Live sends it to Google, and a ChatGPT session sends it to OpenAI.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Turn your voice commands into actions. Speech is recognized on this iPhone.</string>
   <key>NSLocalNetworkUsageDescription</key><string>SkyPhone uses the local network to find and pair with this iPhone so you can control it by voice.</string>
   <key>NSBonjourServices</key><array>

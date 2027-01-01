@@ -7,6 +7,7 @@ struct FreeModeView: View {
     @State private var vpnChoice = VPNChoice(.tap)
     @Environment(\.dismiss) private var dismiss
     @State private var choosingAI = false
+    @State private var askingLive = false
     private let settings = AISettings.shared
     private let blue = Color(red: 0.14, green: 0.35, blue: 0.88)
 
@@ -30,7 +31,7 @@ struct FreeModeView: View {
         switch session.state {
         case .off: "Free voice control"
         case .connecting: "Connecting…"
-        case .listening: "Listening"
+        case .listening: session.live ? "Live" : "Listening"
         case .working: "Working"
         }
     }
@@ -52,7 +53,12 @@ struct FreeModeView: View {
                     if session.active && !session.heard.isEmpty {
                         Text("Heard: “\(session.heard)”").font(.callout).privacySensitive()
                     }
-                    if session.recording {
+                    if session.live && !session.said.isEmpty {
+                        Text(session.said).font(.callout.weight(.medium)).privacySensitive()
+                    }
+                    if session.recording && session.live {
+                        Text("Go to any app and talk normally. Any language.").font(.callout.weight(.semibold))
+                    } else if session.recording {
                         Text("Say “open” and an app name, or go to any app and talk.").font(.callout.weight(.semibold))
                     }
                     Button { choosingAI = true } label: {
@@ -84,18 +90,21 @@ struct FreeModeView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 10) {
-                    Text(settings.brain.map { "Your voice stays on this iPhone. “Sky” requests share your words and screen with \($0.provider.name). Watch what it does." }
+                    Text(session.live && session.active ? "Live: Google hears your voice and sees your screen until you tap Stop."
+                         : settings.brain.map { "Your voice stays on this iPhone. “Sky” requests share your words and screen with \($0.provider.name). Watch what it does." }
                          ?? "Your voice and screen stay on this iPhone. It can make mistakes, so watch what it does.")
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    Button {
-                        if session.active { session.stop() }
-                        else { session.begin(model) { await vpnChoice.confirm() } }
-                    } label: {
-                        Text(session.active ? "Stop" : "Start")
-                            .font(.headline).foregroundStyle(.white)
-                            .frame(maxWidth: .infinity, minHeight: 56)
-                            .background(session.active ? Color.red : blue, in: RoundedRectangle(cornerRadius: 20))
-                    }.accessibilityIdentifier("free.start")
+                    if session.active {
+                        bigButton("Stop", .red) { session.stop() }.accessibilityIdentifier("free.stop")
+                    } else {
+                        bigButton(settings.liveReady ? "Start Live" : "Set up Live (free Gemini key)", blue) {
+                            if !settings.liveReady { settings.provider = .gemini; choosingAI = true }
+                            else if settings.liveAgreed { startLive() }
+                            else { askingLive = true }
+                        }.accessibilityIdentifier("free.live")
+                        Button("Start simple commands") { session.begin(model) { await vpnChoice.confirm() } }
+                            .frame(minHeight: 44).accessibilityIdentifier("free.start")
+                    }
                 }.padding(.horizontal, 24).padding(.vertical, 12).background(.bar)
             }
             .toolbar {
@@ -105,7 +114,23 @@ struct FreeModeView: View {
                 }
             }
             .inlineVPNChoice(vpnChoice)
+            .alert("Share live with Google?", isPresented: $askingLive) {
+                Button("Cancel", role: .cancel) { }
+                Button("Agree and start") { settings.agreeToLive(); startLive() }
+            } message: {
+                Text("While Live is on, your voice and your screen go to Google Gemini nonstop, including notifications. On the free plan Google may use them to improve its products and people may review them. You must be 18 or older. Stop Live before opening banking, passwords or private chats.")
+            }
             .sheet(isPresented: $choosingAI) { AIChoiceView() }
+        }
+    }
+
+    private func startLive() { session.begin(model, live: true) { await vpnChoice.confirm() } }
+
+    private func bigButton(_ title: String, _ color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.headline).foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 56)
+                .background(color, in: RoundedRectangle(cornerRadius: 20))
         }
     }
 }

@@ -102,14 +102,32 @@ private struct SpeechUpdate: Sendable {
     @ObservationIgnored private let voice = AnswerVoice()
     @ObservationIgnored private var talkingUntil = 0.0
     @ObservationIgnored private var recent = [String]()
+    /// Gemini hears, watches and talks continuously.
+    private(set) var live = false
+    private(set) var said = ""
+    @ObservationIgnored private let link = GeminiLink()
+    @ObservationIgnored private let liveMic = LiveMic()
+    @ObservationIgnored private let speaker = LiveSpeaker()
+    @ObservationIgnored private var liveTasks = [Task<Void, Never>]()
+    @ObservationIgnored private var callQueue: AsyncStream<GeminiCall>.Continuation?
+    @ObservationIgnored private var dropped = Set<String>()
+    @ObservationIgnored private var handle: String?
+    @ObservationIgnored private var modelIndex = 0
+    @ObservationIgnored private var linkReady = false
+    @ObservationIgnored private var retries = 0
+    @ObservationIgnored private var reconnect: Task<Void, Never>?
+    @ObservationIgnored private var freshTurn = true
+    @ObservationIgnored private var ownerWords = [(at: Double, text: String)]()
     @ObservationIgnored private var lastAction = Date.distantPast
     private static let idleLimit = 600.0
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     // MARK: Start and stop
 
-    func begin(_ model: ProbeModel, confirmSwitch: @escaping @MainActor () async -> Bool) {
+    func begin(_ model: ProbeModel, live: Bool = false, confirmSwitch: @escaping @MainActor () async -> Bool) {
         guard state == .off, start == nil else { return }
+        self.live = live
+        said = ""
         state = .connecting
         heard = ""
         status = "Connecting to this iPhone…"
@@ -121,10 +139,13 @@ private struct SpeechUpdate: Sendable {
                 guard await AVAudioApplication.requestRecordPermission() else {
                     throw GlideError("Allow the microphone for SkyPhone in Settings.")
                 }
-                guard await Self.allowSpeech() else {
-                    throw GlideError("Allow Speech Recognition for SkyPhone in Settings.")
+                self.recognizer = nil
+                if !live {
+                    guard await Self.allowSpeech() else {
+                        throw GlideError("Allow Speech Recognition for SkyPhone in Settings.")
+                    }
+                    self.recognizer = try Self.localRecognizer()
                 }
-                self.recognizer = try Self.localRecognizer()
                 try await model.restorePhone(confirmSwitch: confirmSwitch)
                 try Task.checkCancellation()
                 try self.open(model)
@@ -192,6 +213,7 @@ private struct SpeechUpdate: Sendable {
             _ = try? await self.launcher.openApp(.installedApp("skyphone app list check"), patience: .seconds(11)) { self.recording }
             self.work = nil
             guard self.recording else { return }
+            if self.live { self.startLive(); return }
             self.state = .listening
             self.status = "Listening"
         }
@@ -209,6 +231,7 @@ private struct SpeechUpdate: Sendable {
         noteTimer?.cancel(); noteTimer = nil
         launcher.cancelLaunch()
         voice.stop()
+        stopLive()
         talkingUntil = 0
         recent = []
         turn += 1
@@ -263,7 +286,7 @@ private struct SpeechUpdate: Sendable {
         let node = engine.inputNode
         let format = node.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw GlideError("No microphone available.") }
-        node.installTap(onBus: 0, bufferSize: 2048, format: format, block: Self.tap(feed))
+        node.installTap(onBus: 0, bufferSize: 2048, format: format, block: live ? LiveMic.tap(liveMic) : Self.tap(feed))
         do { try engine.start() } catch {
             node.removeTap(onBus: 0)
             throw GlideError("The microphone didn’t start. Close other apps that use it and try again.")
@@ -311,6 +334,7 @@ private struct SpeechUpdate: Sendable {
 
     private func restartAudio() {
         guard recording else { return }
+        speaker.stop()
         stopAudio()
         do {
             try startAudio()
@@ -371,8 +395,12 @@ private struct SpeechUpdate: Sendable {
             // Steady background talk must not hold a command back forever.
             if now - changedAt > 1.1 || now - turnStarted > 60 { accept(hearing) }
         } else if now - turnStarted > 50 { listen() }
+        if live {
+            liveMic.silence(speaker.speaking && LiveSpeaker.audible)
+            if speaker.speaking { lastCommand = now }
+        }
         if work == nil, now - lastCommand > Self.idleLimit {
-            stop("Stopped after 10 minutes without a command.")
+            stop("Stopped after 10 quiet minutes.")
         }
     }
 
@@ -756,4 +784,221 @@ private struct SpeechUpdate: Sendable {
         }
         answer("That’s as far as I can go. Tell me the next step.")
     }
+
+    // MARK: Gemini Live
+
+    private func startLive() {
+        status = "Connecting to Gemini…"
+        modelIndex = 0
+        retries = 0
+        handle = nil
+        ownerWords = []
+        dropped = []
+        let (sound, soundSink) = AsyncStream<(Data, Int)>.makeStream(bufferingPolicy: .bufferingNewest(20))
+        liveMic.start(soundSink)
+        let (calls, callSink) = AsyncStream<GeminiCall>.makeStream()
+        callQueue = callSink
+        liveTasks = [
+            Task { [weak self] in
+                for await (pcm, rate) in sound {
+                    guard let self, !Task.isCancelled else { return }
+                    if self.linkReady, let message = try? GeminiWire.audio(pcm, rate: rate) { self.link.send(message) }
+                }
+            },
+            Task { [weak self] in
+                var last = Date.distantPast
+                while !Task.isCancelled {
+                    if let self, let sent = await self.sendPicture(after: last) { last = sent }
+                    do { try await Task.sleep(for: .milliseconds(1400)) } catch { return }
+                }
+            },
+            Task { [weak self] in
+                for await call in calls {
+                    guard let self, !Task.isCancelled else { return }
+                    await self.answer(call)
+                }
+            },
+        ]
+        connect()
+    }
+
+    private func stopLive() {
+        linkReady = false
+        reconnect?.cancel(); reconnect = nil
+        link.close()
+        liveMic.stop()
+        speaker.stop()
+        callQueue?.finish(); callQueue = nil
+        for task in liveTasks { task.cancel() }
+        liveTasks = []
+        handle = nil
+        ownerWords = []
+    }
+
+    private func connect() {
+        guard recording, live else { return }
+        guard let key = AISettings.shared.liveKey else { stop("Add your Gemini key first. Tap AI."); return }
+        linkReady = false
+        do {
+            let setup = try GeminiWire.setup(model: GeminiWire.models[modelIndex], handle: handle)
+            try link.open(key: key, setup: setup, event: { [weak self] in self?.receive($0) },
+                          ended: { [weak self] in self?.linkEnded($0) })
+        } catch { stop("Couldn’t connect to Gemini. Try again.") }
+    }
+
+    private func linkEnded(_ ending: GeminiLink.Ending) {
+        guard recording, live else { return }
+        let wasReady = linkReady
+        linkReady = false
+        speaker.hush()
+        if wasReady { retries = 0 }
+        if case .closed(let reason) = ending {
+            let plain = reason.lowercased()
+            if plain.contains("api key") || plain.contains("api_key") || plain.contains("permission") {
+                stop("Gemini didn’t accept your key. Check it under AI."); return
+            }
+            if plain.contains("quota") || plain.contains("exhausted") || plain.contains("rate limit") {
+                stop("You reached Gemini’s free limit. Wait a bit and try again."); return
+            }
+            if !wasReady {
+                // An expired session handle, or a model that is no longer offered.
+                if handle != nil { handle = nil }
+                else if modelIndex + 1 < GeminiWire.models.count { modelIndex += 1 }
+                else {
+                    let detail = SkydiveAccessDenied.reason(in: ["detail": reason]).map { String($0.prefix(160)) } ?? ""
+                    stop("Gemini Live didn’t start. " + detail); return
+                }
+                connect()
+                return
+            }
+        }
+        retries += 1
+        guard retries <= 5 else { stop("The connection to Gemini was lost. Check your internet and tap Start Live."); return }
+        status = "Reconnecting to Gemini…"
+        let delay = Double(retries)
+        reconnect?.cancel()
+        reconnect = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.connect()
+        }
+    }
+
+    private func receive(_ event: GeminiEvent) {
+        guard recording, live else { return }
+        switch event {
+        case .ready:
+            linkReady = true
+            state = .listening
+            status = "Live. Just talk."
+            activity.update(.sharing)
+        case .audio(let pcm):
+            speaker.play(pcm)
+            liveMic.silence(LiveSpeaker.audible)
+        case .heard(let text):
+            lastCommand = now
+            if freshTurn { heard = ""; said = ""; freshTurn = false }
+            heard = String((heard + text).suffix(400))
+            ownerWords.append((now, text))
+            ownerWords.removeAll { now - $0.at > 45 }
+            if FreeCommand.parse(heard) == [.end] { stop() }
+        case .said(let text): said = String((said + text).suffix(600))
+        case .interrupted: speaker.hush()
+        case .turnDone: freshTurn = true
+        case .calls(let calls):
+            lastCommand = now
+            for call in calls { callQueue?.yield(call) }
+        case .cancelled(let ids): dropped.formUnion(ids)
+        case .resume(let next): handle = next
+        case .closingSoon:
+            // Google ends each connection after about ten minutes.
+            link.close()
+            connect()
+        }
+    }
+
+    // SkyPhone's own screen is never sent.
+    private func sendPicture(after last: Date) async -> Date? {
+        guard recording, live, linkReady, let model, model.backgrounded, model.session?.id == device?.id,
+              let frame = model.latestFrame, frame.metadata.receivedAt > last,
+              GlideControlState.captureIsFresh(frame.metadata.receivedAt, now: Date()),
+              let jpeg = await CloudBrain.picture(frame), recording, linkReady, model.backgrounded,
+              let message = try? GeminiWire.picture(jpeg) else { return nil }
+        link.send(message)
+        return frame.metadata.receivedAt
+    }
+
+    private func answer(_ call: GeminiCall) async {
+        guard recording, live, !dropped.contains(call.id) else { return }
+        state = .working
+        var ok = true, message = "done"
+        do { message = try await run(call) }
+        catch {
+            ok = false
+            message = (error as? GlideError)?.message ?? "That didn’t work. The screen may have changed."
+        }
+        guard recording, live else { return }
+        // Let Gemini see the outcome before it continues.
+        if model?.backgrounded == true, (try? await screen()) != nil { _ = await sendPicture(after: .distantPast) }
+        guard recording, live else { return }
+        state = .listening
+        status = "Live. Just talk."
+        guard !dropped.contains(call.id), let reply = try? GeminiWire.result(call, ok: ok, message) else { return }
+        link.send(reply)
+    }
+
+    private func run(_ call: GeminiCall) async throws -> String {
+        switch call.name {
+        case "open_app":
+            guard !call.text.isEmpty, call.text.utf8.count <= 80 else { throw GlideError("Give the app’s name.") }
+            try await open(call.text)
+            return "\(call.text) is open"
+        case "go_home": try await perform(.home); return "on the Home Screen"
+        case "go_back": try await perform(.back); return "went back"
+        case "scroll":
+            switch call.text {
+            case "up": try await perform(.scroll(.up))
+            case "left": try await perform(.swipe(.right))
+            case "right": try await perform(.swipe(.left))
+            default: try await perform(.scroll(.down))
+            }
+            return "scrolled"
+        case "type_text":
+            guard !call.text.isEmpty else { throw GlideError("Nothing to type.") }
+            status = "Typing…"
+            try await perform(.type(call.text))
+            return "typed"
+        case "press_enter":
+            guard model?.backgrounded == true else { throw GlideError("Open an app first.") }
+            let labels = try await ScreenReader.read(try await screen().0)
+            let words = Set(LabelMatch.plain(ownerSaid).split(separator: " ").map(String.init))
+            guard CloudAction.canSubmit(labels) || !words.isDisjoint(with: ["enter", "send", "search", "return", "submit"]) else {
+                throw GlideError("This could send something. Ask the owner to say “press enter”.")
+            }
+            try await perform(.returnKey)
+            return "pressed Return"
+        case "tap":
+            guard model?.backgrounded == true else { throw GlideError("SkyPhone is on screen. Open an app first.") }
+            let (frame, geometry) = try await screen()
+            let labels = try await ScreenReader.read(frame)
+            let found = GeminiWire.target(call, in: labels)
+            guard let point = found.map({ (x: $0.x, y: $0.y) }) ?? GeminiWire.point(call) else {
+                throw GlideError("That isn’t on the screen. Look again.")
+            }
+            let beside = found ?? CloudAction.risky(x: point.x, y: point.y, labels: labels)
+            // Check the model's own words too, in case the text wasn't readable.
+            for name in [beside?.text, call.text].compactMap({ $0 }) {
+                switch GeminiWire.permission(for: name, ownerSaid: ownerSaid) {
+                case .fine: break
+                case .askOwner: throw GlideError("Ask the owner first. They must say “\(name.prefix(40))”.")
+                case .byHand: throw GlideError("You can’t press “\(name.prefix(40))”. Ask the owner to press it by hand.")
+                }
+            }
+            status = found.map { "Tapping \($0.text.prefix(40))…" } ?? "Tapping…"
+            try await deliver(.tap(x: point.x, y: point.y), geometry)
+            return "tapped"
+        default: throw GlideError("Unknown tool.")
+        }
+    }
+
+    private var ownerSaid: String { ownerWords.map { $0.text }.joined() }
 }

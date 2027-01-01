@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/main.swift" <<'SWIFT'
+import Foundation
 func expect(_ spoken: String, _ commands: [FreeCommand]) {
     let result = FreeCommand.parse(spoken)
     precondition(result == commands, "\(spoken) -> \(result)")
@@ -71,8 +72,44 @@ for safe in ["Search", "Library", "Settings", "Home"] { precondition(!LabelMatch
     precondition(CloudAction.canSubmit(send) && !CloudAction.canSubmit([send[0]]) && !CloudAction.canSubmit(labels))
 }
 check()
+@MainActor func checkLive() throws {
+    func json(_ text: String) -> [String: Any] { (try! JSONSerialization.jsonObject(with: Data(text.utf8))) as! [String: Any] }
+    let setup = json(try GeminiWire.setup(model: "gemini-3.8-live", handle: "abc"))["setup"] as! [String: Any]
+    precondition(setup["model"] as? String == "models/gemini-3.8-live")
+    precondition((setup["generationConfig"] as? [String: Any])?["responseModalities"] as? [String] == ["AUDIO"])
+    precondition((setup["sessionResumption"] as? [String: Any])?["handle"] as? String == "abc")
+    let tools = ((setup["tools"] as! [[String: Any]])[0]["functionDeclarations"]) as! [[String: Any]]
+    precondition(tools.count == 7 && tools.allSatisfy { $0["behavior"] as? String == "BLOCKING" })
+    func events(_ text: String) -> [GeminiEvent] { GeminiWire.events(Data(text.utf8)) }
+    precondition(events(#"{"setupComplete":{}}"#) == [.ready] && events("nonsense").isEmpty && events("{}").isEmpty)
+    precondition(events(#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAE="}}]},"outputTranscription":{"text":"Hi"}}}"#) == [.audio(Data([0, 1])), .said("Hi")])
+    precondition(events(#"{"serverContent":{"interrupted":true}}"#) == [.interrupted])
+    precondition(events(#"{"serverContent":{"inputTranscription":{"text":"open"},"turnComplete":true}}"#) == [.heard("open"), .turnDone])
+    let tap = GeminiCall(id: "1", name: "tap", text: "Reply", x: 210, y: 690)
+    precondition(events(#"{"toolCall":{"functionCalls":[{"id":"1","name":"tap","args":{"text":"Reply","x":210,"y":"690"}}]}}"#) == [.calls([tap])])
+    precondition(events(#"{"toolCallCancellation":{"ids":["1"]}}"#) == [.cancelled(["1"])])
+    precondition(events(#"{"sessionResumptionUpdate":{"newHandle":"h","resumable":true}}"#) == [.resume("h")])
+    precondition(events(#"{"sessionResumptionUpdate":{"resumable":false}}"#).isEmpty && events(#"{"goAway":{"timeLeft":"5s"}}"#) == [.closingSoon])
+    // The nearest of two identical buttons.
+    precondition(GeminiWire.target(tap, in: labels) == labels[2])
+    precondition(GeminiWire.target(GeminiCall(id: "", name: "tap", text: "Camera", x: 200, y: 200), in: labels) == nil)
+    precondition(GeminiWire.point(GeminiCall(id: "", name: "tap", text: "", x: 500, y: 5)) == nil)
+    precondition(GeminiWire.permission(for: "Library", ownerSaid: "") == .fine)
+    precondition(GeminiWire.permission(for: "Send", ownerSaid: "what is this") == .askOwner)
+    precondition(GeminiWire.permission(for: "Send", ownerSaid: "okay, send it") == .fine)
+    for label in ["Buy Now", "Delete", "Pay with card"] { precondition(GeminiWire.permission(for: label, ownerSaid: "buy pay delete") == .byHand, label) }
+    var resampler = VoiceResampler(from: 48_000)
+    let sound = [Float](repeating: 0.5, count: 4_800)
+    let pcm = sound.withUnsafeBufferPointer { resampler.convert($0, silent: false) }
+    precondition(pcm.count == 3_200 && resampler.rate == 16_000 && pcm.withUnsafeBytes { $0.load(as: Int16.self) } == 16_383)
+    let quiet = sound.withUnsafeBufferPointer { resampler.convert($0, silent: true) }
+    precondition(quiet.count == 3_200 && quiet.allSatisfy { $0 == 0 })
+    precondition(VoiceResampler(from: 8_000).rate == 8_000)
+}
+try checkLive()
+print("Gemini Live passed: setup, events, nearest button, owner permission and audio.")
 print("Online AI replies passed: actions, positions, bad replies, risky buttons and submit rules.")
 print("Free voice commands passed: parsing, ignored conversation, label matching and owner-only actions.")
 SWIFT
-swiftc -swift-version 6 Examples/CellUseDemo/{FreeCommand,CloudStep}.swift "$tmp/main.swift" -o "$tmp/check"
+swiftc -swift-version 6 Examples/CellUseDemo/{FreeCommand,CloudStep,GeminiWire}.swift "$tmp/main.swift" -o "$tmp/check"
 "$tmp/check"

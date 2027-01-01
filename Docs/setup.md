@@ -81,7 +81,10 @@ visible text only, not icons. The on-device model never taps Send, Buy, Delete
 and similar buttons by itself. To use a stronger model that sees the screen,
 tap **AI** and add your own key for Gemini, Groq, OpenRouter, OpenAI or Claude.
 The key is saved in the Keychain. Each “Sky” request then sends your words and
-one screenshot per step to that company. Say “stop” to cancel or “stop listening” to end.
+one screenshot per step to that company. **Start Live** uses the Gemini key for a
+continuous conversation: Google receives your voice and about one screenshot every
+1.4 seconds until you stop. Payments, deletion and passwords must be done by hand.
+Say “stop” to cancel or “stop listening” to end.
 
 ### While an agent runs
 

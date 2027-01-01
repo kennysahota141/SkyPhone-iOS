@@ -101,6 +101,15 @@ enum AIProvider: String, CaseIterable, Identifiable {
         Self.store.set(yes, forKey: "free.ai.agreed." + provider.rawValue)
     }
 
+    /// Live sends voice and screen nonstop, so it has its own consent.
+    private(set) var liveAgreed = UserDefaults.standard.bool(forKey: "free.ai.live.agreed")
+    func agreeToLive() {
+        liveAgreed = true
+        Self.store.set(true, forKey: "free.ai.live.agreed")
+    }
+    var liveReady: Bool { savedKeys.contains(.gemini) }
+    var liveKey: String? { liveAgreed ? Self.readKey(.gemini) : nil }
+
     /// Nil means use Apple's on-device model.
     var brain: CloudBrain? {
         guard provider != .apple, agreed.contains(provider), !model(for: provider).isEmpty,
@@ -132,6 +141,10 @@ enum AIProvider: String, CaseIterable, Identifiable {
         savedKeys.remove(provider)
         models[provider] = nil
         agree(false, to: provider)
+        if provider == .gemini {
+            liveAgreed = false
+            Self.store.set(false, forKey: "free.ai.live.agreed")
+        }
     }
 
     private static func query(_ provider: AIProvider) -> [String: Any] {
