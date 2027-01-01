@@ -72,7 +72,7 @@ service-readiness check requires it; renew signing when required by your account
 
 ### Free voice control
 
-After pairing, tap **Use free voice control** on the home screen. It needs no
+After pairing, tap **AI and voice commands** on the home screen. It needs no
 ChatGPT account, key or payment. Speech recognition, screen text and planning
 run on the iPhone with Apple's Speech, Vision and Foundation Models frameworks.
 Say “open YouTube”, “tap Settings”, “scroll down”, “type hello” or “go home”.
@@ -81,7 +81,8 @@ visible text only, not icons. The on-device model never taps Send, Buy, Delete
 and similar buttons by itself. To use a stronger model that sees the screen,
 tap **AI** and add your own key for Gemini, Groq, OpenRouter, OpenAI or Claude.
 The key is saved in the Keychain. Each “Sky” request then sends your words and
-one screenshot per step to that company. **Start Live** uses the Gemini key for a
+one screenshot per step to that company. **Start sharing** on the home screen uses
+the chosen AI. Without Wi-Fi it guides you through a short Airplane Mode step. With Gemini it is a
 continuous conversation: Google receives your voice and about one screenshot every
 1.4 seconds until you stop. Payments, deletion and passwords must be done by hand.
 Say “stop” to cancel or “stop listening” to end.

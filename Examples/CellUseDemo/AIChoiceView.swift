@@ -14,7 +14,7 @@ struct AIChoiceView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("AI for “Sky” requests") {
+                Section("Which AI") {
                     Picker("AI", selection: $settings.provider) {
                         ForEach(AIProvider.allCases) { Text($0.name).tag($0) }
                     }
@@ -36,7 +36,7 @@ struct AIChoiceView: View {
                     }
                     if hasKey {
                         Section {
-                            Toggle("Share my screen with \(provider.name)", isOn: Binding(
+                            Toggle("Use it for “Sky” requests too", isOn: Binding(
                                 get: { settings.agreed.contains(provider) }, set: { settings.agree($0, to: provider) }))
                         } footer: {
                             Text(provider.warning + " Don’t use it on banking, password or private message screens.")
@@ -69,7 +69,7 @@ struct AIChoiceView: View {
             do {
                 try await settings.save(key, for: target)
                 entered = ""
-                message = "It works. Turn on screen sharing below."
+                message = settings.provider == target ? "It works. Tap Done." : ""
             } catch { message = error.localizedDescription }
         }
     }

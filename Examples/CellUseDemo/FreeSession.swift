@@ -102,8 +102,13 @@ private struct SpeechUpdate: Sendable {
     @ObservationIgnored private let voice = AnswerVoice()
     @ObservationIgnored private var talkingUntil = 0.0
     @ObservationIgnored private var recent = [String]()
-    /// Gemini hears, watches and talks continuously.
-    private(set) var live = false
+    /// commands: fixed phrases and "Sky". live: Gemini hears and watches
+    /// continuously. talk: every sentence goes to the chosen AI.
+    enum Mode { case commands, live, talk }
+    private(set) var mode = Mode.commands
+    var live: Bool { mode == .live }
+    /// What the owner must do before the local link can start without Wi-Fi.
+    private(set) var cellular: CellularStartup?
     private(set) var said = ""
     @ObservationIgnored private let link = GeminiLink()
     @ObservationIgnored private let liveMic = LiveMic()
@@ -124,9 +129,9 @@ private struct SpeechUpdate: Sendable {
 
     // MARK: Start and stop
 
-    func begin(_ model: ProbeModel, live: Bool = false, confirmSwitch: @escaping @MainActor () async -> Bool) {
+    func begin(_ model: ProbeModel, mode: Mode = .commands, confirmSwitch: @escaping @MainActor () async -> Bool) {
         guard state == .off, start == nil else { return }
-        self.live = live
+        self.mode = mode
         said = ""
         state = .connecting
         heard = ""
@@ -140,13 +145,13 @@ private struct SpeechUpdate: Sendable {
                     throw GlideError("Allow the microphone for SkyPhone in Settings.")
                 }
                 self.recognizer = nil
-                if !live {
+                if mode != .live {
                     guard await Self.allowSpeech() else {
                         throw GlideError("Allow Speech Recognition for SkyPhone in Settings.")
                     }
                     self.recognizer = try Self.localRecognizer()
                 }
-                try await model.restorePhone(confirmSwitch: confirmSwitch)
+                try await self.reach(model, confirmSwitch: confirmSwitch)
                 try Task.checkCancellation()
                 try self.open(model)
             } catch {
@@ -156,6 +161,45 @@ private struct SpeechUpdate: Sendable {
                 if !model.closing, model.hasSession || model.discoveryActive { await model.stop() }
             }
         }
+    }
+
+    // iOS refuses the local link while cellular is the active network. It can
+    // start offline and then keeps working once cellular data is back.
+    private func reach(_ model: ProbeModel, confirmSwitch: @escaping @MainActor () async -> Bool) async throws {
+        if try await model.resumeCellularLink() { return }
+        guard await CellularStartup.Path.sample() == .cellular else {
+            try await model.restorePhone(confirmSwitch: confirmSwitch)
+            return
+        }
+        try await model.connectLocalVPN(confirmSwitch: confirmSwitch)
+        try await wait(for: .pause)
+        status = "Connecting to this iPhone…"
+        try await model.restorePhone()
+        if try await wait(for: .resume) == .cellular { model.allowCellularRestart() }
+        // Data is back. Make sure the link survived the change.
+        status = "Almost ready…"
+        let deadline = now + 6
+        while !model.readyToStream, now < deadline { try await Task.sleep(for: .milliseconds(200)) }
+        guard model.readyToStream else { throw GlideError("The connection dropped when data came back. Tap Start sharing and try again.") }
+    }
+
+    @discardableResult
+    private func wait(for step: CellularStartup) async throws -> CellularStartup.Path {
+        cellular = step
+        defer { cellular = nil }
+        let deadline = now + 180
+        while now < deadline {
+            try Task.checkCancellation()
+            // Control Center makes the app inactive. Continue once it's closed.
+            if UIApplication.shared.applicationState == .active {
+                let path = await CellularStartup.Path.sample()
+                try Task.checkCancellation()
+                if step.accepts(path) { return path }
+            }
+            try await Task.sleep(for: .milliseconds(600))
+        }
+        throw GlideError(step == .pause ? "Airplane Mode wasn’t turned on. Tap Start sharing to try again."
+                                        : "Your internet didn’t come back. Turn off Airplane Mode and tap Start sharing.")
     }
 
     private static func explain(_ error: Error) -> String {
@@ -221,9 +265,10 @@ private struct SpeechUpdate: Sendable {
 
     func stop(_ reason: String = "") {
         guard state != .off else { return }
+        let wasWorking = work != nil
         state = .off
         recording = false
-        status = reason
+        status = reason.isEmpty && cellular != nil ? "If Airplane Mode is on, turn it off." : reason
         start?.cancel()
         work?.cancel(); work = nil
         ticker?.cancel(); ticker = nil
@@ -247,13 +292,15 @@ private struct SpeechUpdate: Sendable {
         self.device = nil
         model?.liveFrameSignal?.finish()
         model?.liveFrameSignal = nil
-        if let model, model.session?.id == device.id { model.disconnectAfterLiveStop() }
+        guard let model, model.session?.id == device.id else { return }
+        // On cellular, keep the link for a moment so a restart needs no Airplane Mode.
+        if wasWorking || !model.parkCellularLink() { model.disconnectAfterLiveStop() }
     }
 
     func sceneChanged(background: Bool) {
         guard recording else {
             // Connecting needs the app on screen for permission prompts.
-            if background && state == .connecting { stop("Keep SkyPhone open until it says Listening.") }
+            if background && state == .connecting && cellular == nil { stop("Keep SkyPhone open until it says Listening.") }
             return
         }
         activity.setBackgrounded(background)
@@ -407,7 +454,9 @@ private struct SpeechUpdate: Sendable {
     private func accept(_ text: String) {
         heard = text
         listen()
-        let commands = FreeCommand.parse(text)
+        var commands = FreeCommand.parse(text)
+        // While sharing, anything that isn't a simple command is for the AI.
+        if mode == .talk, commands.isEmpty, work == nil, text.split(separator: " ").count > 1 { commands = [.ask(text)] }
         if commands.contains(.end) { stop(); return }
         if commands.contains(.cancel) {
             work?.cancel()

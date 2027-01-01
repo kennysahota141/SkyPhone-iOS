@@ -58,6 +58,15 @@ enum AIProvider: String, CaseIterable, Identifiable {
         case .apple, .openAI: ""
         }
     }
+    /// Shown before the first Start sharing.
+    var sharingNotice: String {
+        let what = self == .gemini
+            ? "While sharing is on, your voice and your screen go to Google Gemini nonstop, including notifications."
+            : "While sharing is on, the words you say and a picture of your screen for each request go to \(name), including notifications."
+        let rules = self == .gemini || self == .openRouter
+            ? " On free plans they may be used to improve AI, and people may review them." : " Their privacy rules apply, and paid plans charge you."
+        return what + rules + (self == .gemini ? " You must be 18 or older." : "") + " Stop before opening banking, passwords or private chats."
+    }
     var warning: String {
         let shared = "When you say “Sky”, SkyPhone sends your words and a picture of your screen to \(name)."
         switch self {
@@ -82,12 +91,13 @@ enum AIProvider: String, CaseIterable, Identifiable {
     var speaks: Bool { didSet { Self.store.set(!speaks, forKey: "free.ai.silent") } }
 
     private init() {
-        provider = AIProvider(rawValue: Self.store.string(forKey: "free.ai") ?? "") ?? .apple
+        provider = AIProvider(rawValue: Self.store.string(forKey: "free.ai") ?? "") ?? .gemini
         speaks = !Self.store.bool(forKey: "free.ai.silent")
         for item in AIProvider.allCases where item != .apple {
             if Self.readKey(item) != nil { savedKeys.insert(item) }
             if let model = Self.store.string(forKey: "free.ai.model." + item.rawValue) { chosen[item] = model }
             if Self.store.bool(forKey: "free.ai.agreed." + item.rawValue) { agreed.insert(item) }
+            if Self.store.bool(forKey: Self.sharingKey(item)) { sharing.insert(item) }
         }
     }
 
@@ -101,14 +111,17 @@ enum AIProvider: String, CaseIterable, Identifiable {
         Self.store.set(yes, forKey: "free.ai.agreed." + provider.rawValue)
     }
 
-    /// Live sends voice and screen nonstop, so it has its own consent.
-    private(set) var liveAgreed = UserDefaults.standard.bool(forKey: "free.ai.live.agreed")
-    func agreeToLive() {
-        liveAgreed = true
-        Self.store.set(true, forKey: "free.ai.live.agreed")
+    /// Start sharing sends everything the owner says, so it has its own consent.
+    private(set) var sharing: Set<AIProvider> = []
+    private static func sharingKey(_ provider: AIProvider) -> String {
+        provider == .gemini ? "free.ai.live.agreed" : "free.ai.share.agreed." + provider.rawValue
     }
-    var liveReady: Bool { savedKeys.contains(.gemini) }
-    var liveKey: String? { liveAgreed ? Self.readKey(.gemini) : nil }
+    func share(_ yes: Bool, with provider: AIProvider) {
+        if yes { sharing.insert(provider) } else { sharing.remove(provider) }
+        Self.store.set(yes, forKey: Self.sharingKey(provider))
+        if yes { agree(true, to: provider) }
+    }
+    var liveKey: String? { sharing.contains(.gemini) ? Self.readKey(.gemini) : nil }
 
     /// Nil means use Apple's on-device model.
     var brain: CloudBrain? {
@@ -141,10 +154,7 @@ enum AIProvider: String, CaseIterable, Identifiable {
         savedKeys.remove(provider)
         models[provider] = nil
         agree(false, to: provider)
-        if provider == .gemini {
-            liveAgreed = false
-            Self.store.set(false, forKey: "free.ai.live.agreed")
-        }
+        share(false, with: provider)
     }
 
     private static func query(_ provider: AIProvider) -> [String: Any] {

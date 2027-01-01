@@ -4,6 +4,10 @@ import SwiftUI
 struct FreeModeView: View {
     let model: ProbeModel
     let session: FreeSession
+    /// Opened with Start sharing on the home screen.
+    var startNow = false
+    @State private var started = false
+    @State private var startAfterSetup = false
     @State private var vpnChoice = VPNChoice(.tap)
     @Environment(\.dismiss) private var dismiss
     @State private var choosingAI = false
@@ -27,11 +31,14 @@ struct FreeModeView: View {
         Example("Stop listening", "Ends the session"),
     ]
 
+    private var ready: Bool { settings.provider == .apple || settings.savedKeys.contains(settings.provider) }
+
     private var title: String {
+        if let step = session.cellular { return step == .pause ? "Turn on Airplane Mode" : "Turn off Airplane Mode" }
         switch session.state {
         case .off: "Free voice control"
         case .connecting: "Connecting…"
-        case .listening: session.live ? "Live" : "Listening"
+        case .listening: session.live ? "Sharing live" : "Listening"
         case .working: "Working"
         }
     }
@@ -50,14 +57,20 @@ struct FreeModeView: View {
                     Text(session.active || !session.status.isEmpty ? session.status
                          : "Control your iPhone with your voice. No ChatGPT, no payment.")
                         .foregroundStyle(.secondary).accessibilityIdentifier("free.status")
+                    if let step = session.cellular {
+                        Text(step == .pause
+                             ? "You’re on cellular data. Open Control Center, tap the airplane, and keep Wi-Fi off. SkyPhone continues by itself. This interrupts calls."
+                             : "Your iPhone is connected. Open Control Center and tap the airplane again. Sharing starts when your data is back.")
+                            .font(.callout.weight(.semibold))
+                    }
                     if session.active && !session.heard.isEmpty {
                         Text("Heard: “\(session.heard)”").font(.callout).privacySensitive()
                     }
                     if session.live && !session.said.isEmpty {
                         Text(session.said).font(.callout.weight(.medium)).privacySensitive()
                     }
-                    if session.recording && session.live {
-                        Text("Go to any app and talk normally. Any language.").font(.callout.weight(.semibold))
+                    if session.recording && session.mode != .commands {
+                        Text(session.live ? "Go to any app and talk normally. Any language." : "Go to any app and talk normally, in English.").font(.callout.weight(.semibold))
                     } else if session.recording {
                         Text("Say “open” and an app name, or go to any app and talk.").font(.callout.weight(.semibold))
                     }
@@ -65,7 +78,7 @@ struct FreeModeView: View {
                         HStack {
                             Label("AI", systemImage: "sparkles").font(.headline)
                             Spacer()
-                            Text(settings.brain?.provider.name ?? (settings.provider == .apple ? settings.provider.name : "Finish \(settings.provider.name) setup"))
+                            Text(ready ? settings.provider.name : "Add \(settings.provider.name) key")
                                 .foregroundStyle(.secondary)
                             Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.secondary)
                         }
@@ -90,20 +103,20 @@ struct FreeModeView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 10) {
-                    Text(session.live && session.active ? "Live: Google hears your voice and sees your screen until you tap Stop."
+                    Text(session.live && session.active ? "Google hears your voice and sees your screen until you tap Stop."
+                         : session.mode == .talk && session.active ? "What you say and your screen go to \(settings.provider.name) until you tap Stop."
                          : settings.brain.map { "Your voice stays on this iPhone. “Sky” requests share your words and screen with \($0.provider.name). Watch what it does." }
                          ?? "Your voice and screen stay on this iPhone. It can make mistakes, so watch what it does.")
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     if session.active {
                         bigButton("Stop", .red) { session.stop() }.accessibilityIdentifier("free.stop")
                     } else {
-                        bigButton(settings.liveReady ? "Start Live" : "Set up Live (free Gemini key)", blue) {
-                            if !settings.liveReady { settings.provider = .gemini; choosingAI = true }
-                            else if settings.liveAgreed { startLive() }
-                            else { askingLive = true }
-                        }.accessibilityIdentifier("free.live")
-                        Button("Start simple commands") { session.begin(model) { await vpnChoice.confirm() } }
-                            .frame(minHeight: 44).accessibilityIdentifier("free.start")
+                        bigButton(ready ? "Start sharing" : "Add \(settings.provider.name) key", blue) { startSharing() }
+                            .accessibilityIdentifier("free.live")
+                        if settings.provider != .apple {
+                            Button("Simple commands only, no AI") { session.begin(model) { await vpnChoice.confirm() } }
+                                .frame(minHeight: 44).accessibilityIdentifier("free.start")
+                        }
                     }
                 }.padding(.horizontal, 24).padding(.vertical, 12).background(.bar)
             }
@@ -114,17 +127,33 @@ struct FreeModeView: View {
                 }
             }
             .inlineVPNChoice(vpnChoice)
-            .alert("Share live with Google?", isPresented: $askingLive) {
+            .alert("Share with \(settings.provider.name)?", isPresented: $askingLive) {
                 Button("Cancel", role: .cancel) { }
-                Button("Agree and start") { settings.agreeToLive(); startLive() }
+                Button("Agree and start") { settings.share(true, with: settings.provider); startSharing() }
             } message: {
-                Text("While Live is on, your voice and your screen go to Google Gemini nonstop, including notifications. On the free plan Google may use them to improve its products and people may review them. You must be 18 or older. Stop Live before opening banking, passwords or private chats.")
+                Text(settings.provider.sharingNotice)
             }
-            .sheet(isPresented: $choosingAI) { AIChoiceView() }
+            .sheet(isPresented: $choosingAI, onDismiss: {
+                guard startAfterSetup else { return }
+                startAfterSetup = false
+                if ready { startSharing() }
+            }) { AIChoiceView() }
+            .task {
+                guard startNow, !started else { return }
+                started = true
+                startSharing()
+            }
         }
     }
 
-    private func startLive() { session.begin(model, live: true) { await vpnChoice.confirm() } }
+    private func startSharing() {
+        guard !session.active else { return }
+        let provider = settings.provider
+        guard ready else { startAfterSetup = true; choosingAI = true; return }
+        guard provider == .apple || settings.sharing.contains(provider) else { askingLive = true; return }
+        let mode: FreeSession.Mode = provider == .apple ? .commands : provider == .gemini ? .live : .talk
+        session.begin(model, mode: mode) { await vpnChoice.confirm() }
+    }
 
     private func bigButton(_ title: String, _ color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {

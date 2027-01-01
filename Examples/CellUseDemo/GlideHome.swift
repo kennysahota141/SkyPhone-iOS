@@ -52,6 +52,10 @@ struct GlideHome: View {
     @State private var live = GlideLive()
     @State private var free = FreeSession()
     @State private var freeMode = false
+    @State private var freeStartsNow = false
+    // Free AI sharing is the default. ChatGPT needs an account with Skydive.
+    @AppStorage("skyphone.useChatGPT") private var useChatGPT = false
+    private var freeHome: Bool { !useChatGPT && offerFree }
     @State private var sharingGuide = false
     @State private var continueFromGuide = false
     @AppStorage("glide.sawSharingGuide") private var sawGuide = false
@@ -147,6 +151,26 @@ struct GlideHome: View {
         !live.active && reconnect == nil && cellularStep == nil && !setup
     }
 
+    @ViewBuilder private var freeActions: some View {
+        Button { openFree(start:true) } label: {
+            Label("Start sharing",systemImage:"waveform").font(.headline).foregroundStyle(.white)
+                .frame(maxWidth:.infinity,minHeight:60)
+                .background {
+                    Capsule().fill(LinearGradient(colors:[Color(red:0.07,green:0.42,blue:0.92),blue,Color(red:0.18,green:0.23,blue:0.78)],
+                        startPoint:.topLeading,endPoint:.bottomTrailing))
+                        .shadow(color:blue.opacity(0.20),radius:14,y:7)
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).frame(maxWidth:380).accessibilityIdentifier("free.home.start")
+        Button { openFree(start:false) } label: {
+            Label("AI and voice commands",systemImage:"sparkles").font(.headline).frame(maxWidth:340,minHeight:44)
+        }
+        .buttonStyle(.bordered).padding(.top,10).accessibilityIdentifier("session.freeMode")
+        Button("Use ChatGPT instead") { problem = ""; useChatGPT = true }
+            .font(.subheadline).frame(minHeight:44)
+    }
+
     private var accessConfirmation: some View {
         Label("Skydive access confirmed",systemImage:"checkmark.circle.fill")
             .font(.subheadline.weight(.semibold))
@@ -160,7 +184,14 @@ struct GlideHome: View {
         reconnect != nil || settings || setup || share || SkydiveLaunch.shared.pending != nil
     }
 
+    private func openFree(start: Bool) {
+        problem = ""
+        freeStartsNow = start
+        freeMode = true
+    }
+
     private var title: String {
+        if freeHome { return "Ready to share?" }
         if reconnect != nil { return "Getting ready…" }
         if live.connected {
             if let issue = live.issue { return issue.title }
@@ -190,6 +221,11 @@ struct GlideHome: View {
         return canStart ? "Ready to dive?" : "Connect this iPhone"
     }
     private var subtitle: String {
+        if freeHome {
+            let ai = AISettings.shared.provider
+            return ai == .apple ? "Control your iPhone with your voice. Free and private."
+                : "\(ai.name) can hear you and see your screen while you share. No ChatGPT needed."
+        }
         if reconnect != nil { return "Keep your iPhone upright while SkyPhone connects." }
         if showVPNWarning { return model.vpnRecoveryHint }
         if resumingSetup { return recovery.guidance }
@@ -244,6 +280,7 @@ struct GlideHome: View {
         guard phase == .active, SkydiveLaunch.shared.consume() else { return }
         guard cellularStep == nil, !live.active, !freeMode, reconnect == nil, !account.busy, !setup, !localTest,
               !share, !explainNotifications, !resumeAfterNotifications, !inbox.presented, page == nil else { return }
+        if freeHome, !settings { openFree(start:true); return }
         account.restoreIfNeeded()
         guard !account.skydiveAccessDenied, !account.needsAccessDecision, !needsInitialCheck else { return }
         if settings {
@@ -583,7 +620,7 @@ struct GlideHome: View {
                                     .symbolRenderingMode(.palette).foregroundStyle(.white,Color(red:0.05,green:0.54,blue:0.35))
                                     .font(.system(size:d * 0.27)).padding(3).background(.white,in:Circle())
                                     .accessibilityHidden(true)
-                            } else if (account.skydiveAccessDenied || account.availability == .unavailable) && !live.active {
+                            } else if !freeHome && (account.skydiveAccessDenied || account.availability == .unavailable) && !live.active {
                                 let badgeSize = d * 0.23
                                 Image(systemName:"xmark")
                                     .font(.system(size:badgeSize * 0.39,weight:.bold))
@@ -631,7 +668,7 @@ struct GlideHome: View {
                         subtitleText
                     }
                 }.padding(.top,12)
-                if account.signedIn && account.skydiveAccessDenied && !account.busy &&
+                if !freeHome && account.signedIn && account.skydiveAccessDenied && !account.busy &&
                     !live.active && reconnect == nil {
                     Link(
                         "See who can use Skydive",
@@ -660,10 +697,10 @@ struct GlideHome: View {
                     } label: {
                         Label("Copy code & open OpenAI",systemImage:"doc.on.doc")
                     }.buttonStyle(.borderedProminent)
-                } else if account.busy || account.checkingAccess {
+                } else if !freeHome && (account.busy || account.checkingAccess) {
                     ProgressView().padding(.top,16)
                 }
-                if !live.active && !account.busy && reconnect == nil {
+                if !freeHome && !live.active && !account.busy && reconnect == nil {
                     if !problem.isEmpty { Text(problem).foregroundStyle(.red).padding(.top,16) }
                     else if showVPNWarning {
                         VPNRecoveryActions(model:model, showCheckAgain: !prioritizeVPNCheck) {
@@ -677,13 +714,13 @@ struct GlideHome: View {
                     }
                 }
                 Spacer(minLength:compact ? 16 : 40)
-                if connectedBeforeSetup || resumingSetup {
+                if !freeHome && (connectedBeforeSetup || resumingSetup) {
                     Label("Your screen and microphone are off.",systemImage:"lock.fill")
                         .font(.footnote).foregroundStyle(ink.opacity(0.75)).padding(.bottom,20)
                 }
                 if live.speech.playing {
                     Button("Stop speaking") { live.speech.interrupt() }.frame(minHeight:44)
-                } else if !live.active && account.signedIn && canStart && reconnect == nil && !showVPNWarning &&
+                } else if !freeHome && !live.active && account.signedIn && canStart && reconnect == nil && !showVPNWarning &&
                     !account.skydiveAccessDenied && !account.needsAccessDecision && !account.requiresAccessRecheck {
                     SpeakRepliesSwitch(speech: live.speech)
                     if live.speech.enabled { ReplyVolumeWarning() }
@@ -691,6 +728,8 @@ struct GlideHome: View {
                 if live.active {
                     if live.speech.enabled { ReplyVolumeWarning() }
                     sessionControls
+                } else if freeHome {
+                    freeActions
                 } else {
                     Button {
                         if prioritizeVPNCheck { model.checkVPNReachability() }
@@ -743,16 +782,16 @@ struct GlideHome: View {
                         }
                     }
                 }
-                if offerFree {
-                    Button { problem = ""; freeMode = true } label: {
-                        Label("Use free voice control",systemImage:"mic.fill").font(.headline)
+                if offerFree && !freeHome {
+                    Button { problem = ""; useChatGPT = false } label: {
+                        Label("Use free AI instead",systemImage:"sparkles").font(.headline)
                             .frame(maxWidth:340,minHeight:44)
                     }
                     .buttonStyle(.bordered).padding(.top,10)
                     .accessibilityHint("Works without ChatGPT.")
                     .accessibilityIdentifier("session.freeMode")
                 }
-                if offerCellular {
+                if offerCellular && !freeHome {
                     Button(action:startOnCellular) {
                         Label("Use cellular data",systemImage:"antenna.radiowaves.left.and.right")
                     }
@@ -760,7 +799,8 @@ struct GlideHome: View {
                     .accessibilityHint("Starts phone control without Wi-Fi.")
                     .accessibilityIdentifier("session.useCellular")
                 }
-                if !live.active && choosingLogin {
+                if freeHome { EmptyView() }
+                else if !live.active && choosingLogin {
                     Button("Sign in with a code instead") { startLogin(usingCode:true) }
                         .font(.subheadline).frame(minHeight:44).padding(.top,8)
                     if canStart {
@@ -773,13 +813,13 @@ struct GlideHome: View {
                 } else if connectedBeforeSetup {
                     Button("Use a different account") { confirmAccountSwitch = true }.frame(minHeight:44)
                 }
-                if !live.active && reconnect == nil && account.signedIn && canStart {
+                if !freeHome && !live.active && reconnect == nil && account.signedIn && canStart {
                     Button("How to share your screen") { sharingGuide = true }.font(.footnote)
                 }
                 if live.streaming {
                     Label(live.speech.speakerMuted ? "Sharing screen · Microphone paused" : "Sharing screen and microphone with OpenAI",systemImage:"dot.radiowaves.left.and.right")
                         .font(.footnote).foregroundStyle(ink.opacity(0.75)).padding(.top,18)
-                } else if !live.active && account.signedIn && canStart && reconnect == nil && !account.skydiveAccessDenied && !account.needsAccessDecision {
+                } else if !freeHome && !live.active && account.signedIn && canStart && reconnect == nil && !account.skydiveAccessDenied && !account.needsAccessDecision {
                     if showAccessConfirmation && live.issue == nil && !showVPNWarning {
                         accessConfirmation.padding(.top,18).transition(.opacity)
                     } else {
@@ -789,7 +829,7 @@ struct GlideHome: View {
                 }
                 Color.clear.frame(height:compact ? 12 : 30).accessibilityHidden(true)
             }.padding(.horizontal,24)
-            if offerSessionTest || choosingLogin || resumingSetup || connectedBeforeSetup || account.skydiveAccessDenied || account.needsAccessDecision || showVPNWarning || textSize.isAccessibilitySize || (UIDevice.current.userInterfaceIdiom == .pad && compact) {
+            if freeHome || offerSessionTest || choosingLogin || resumingSetup || connectedBeforeSetup || account.skydiveAccessDenied || account.needsAccessDecision || showVPNWarning || textSize.isAccessibilitySize || (UIDevice.current.userInterfaceIdiom == .pad && compact) {
                 ScrollView { content.frame(minHeight:geo.size.height) }
                     .scrollBounceBehavior(.basedOnSize)
             } else {
@@ -916,7 +956,7 @@ struct GlideHome: View {
                 .onDisappear { if !account.signedIn { problem = "" } }
         }
         .sheet(isPresented:$localTest) { PhoneTapCheck(model:model) }
-        .fullScreenCover(isPresented:$freeMode) { FreeModeView(model:model,session:free) }
+        .fullScreenCover(isPresented:$freeMode) { FreeModeView(model:model,session:free,startNow:freeStartsNow) }
         .sheet(isPresented:$setup,onDismiss:{ finishingSetup = false }) {
             NavigationStack {
                 if finishingSetup {
