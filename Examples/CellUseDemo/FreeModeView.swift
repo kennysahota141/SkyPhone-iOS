@@ -35,7 +35,7 @@ struct FreeModeView: View {
 
     private var title: String {
         if let step = session.cellular { return step == .pause ? "Turn on Airplane Mode" : "Turn off Airplane Mode" }
-        switch session.state {
+        return switch session.state {
         case .off: "Free voice control"
         case .connecting: "Connecting…"
         case .listening: session.live ? "Sharing live" : "Listening"
